@@ -19,6 +19,8 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
+from .opencode_binary import host_opencode
+
 PASS_ENV = ("PATH", "HOME", "USER", "LANG", "TERM", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
             "XDG_CACHE_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR", "UV_CACHE_DIR",
             "SSL_CERT_FILE", "NIX_SSL_CERT_FILE")
@@ -108,7 +110,7 @@ class Sandbox:
         dest.mkdir(parents=True, exist_ok=True)
         clean_path = os.environ.get("PATH", "")
         for tool in tools:
-            real = shutil.which(tool)
+            real = shutil.which(host_opencode() if tool == "opencode" else tool)
             if not real:
                 continue
             pre = " ".join(shlex.quote(a) for a in self.prefix(Path("/"), env_path=clean_path))

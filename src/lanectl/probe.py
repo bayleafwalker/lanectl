@@ -18,6 +18,7 @@ import subprocess
 from datetime import datetime, timedelta, timezone
 
 from .capacity import AllocationPolicy, PolicyError, format_ts, parse_ts
+from .opencode_binary import host_opencode
 
 PROVIDER = "opencode"
 WINDOW = "day"
@@ -163,6 +164,8 @@ def register(sub) -> dict:
 
 
 def _real_run(argv: list[str]) -> str:
+    if argv[0] == "opencode":
+        argv = [host_opencode(), *argv[1:]]
     return subprocess.run(argv, capture_output=True, text=True, timeout=TIMEOUT_S,
                           check=True).stdout
 
