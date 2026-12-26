@@ -16,7 +16,8 @@ from .contracts import make_event, validate_event
 
 
 def state_dir() -> Path:
-    d = Path(os.environ.get("LANECTL_STATE", Path.home() / ".local/state/lanectl"))
+    # Absolute from here on: workers start in another directory, and sandbox shims live below it.
+    d = Path(os.environ.get("LANECTL_STATE", Path.home() / ".local/state/lanectl")).absolute()
     d.mkdir(parents=True, exist_ok=True)
     return d
 
