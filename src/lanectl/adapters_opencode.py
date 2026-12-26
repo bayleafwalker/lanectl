@@ -21,6 +21,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from .opencode_binary import host_opencode
+
 if TYPE_CHECKING:
     from .adapters import AdapterResult
 
@@ -129,7 +131,8 @@ def run_opencode(*, model: str, worktree: Path, prompt: str, status_file: Path,
                  timeout_s: int, external: bool, env: dict | None = None, cancel_event=None, stop_callback=None) -> AdapterResult:
     """Run OpenCode once and return its outcome, usage and escalation state."""
     started = _utcnow()
-    cmd = ["opencode", "run", "--format", "json", "--model", model, "--", prompt]
+    binary = host_opencode(os.pathsep.join(os.get_exec_path(env)))
+    cmd = [binary, "run", "--format", "json", "--model", model, "--", prompt]
     try:
         proc = subprocess.Popen(
             cmd, cwd=str(worktree), stdin=subprocess.DEVNULL,
