@@ -27,7 +27,7 @@ from .contracts import check_id
 from .gates.failonbase import run_tests_at
 from .lint_release import classify_failure
 from .ready import _first_party
-from .sandbox import from_lane
+from .sandbox import from_lane, require_shim
 
 SCHEMA = 'lanectl-specification/v1'
 MAX_RESPONSE_BYTES = 65536
@@ -119,6 +119,8 @@ def _invoke(repo, lane, base_sha, model, prompt, *, adapter_fn=None, proposal=No
             env['PATH'] = f'{shims}{os.pathsep}{env.get("PATH", "")}'
         fn = adapter_fn or adapters.ADAPTERS[adapters.worker_for(model)]
         local_args = {'sandbox': sb} if adapters.worker_for(model) == 'local' else {}
+        if shims and adapter_fn is None and adapters.worker_for(model) in ('opencode', 'codex', 'claude'):
+            require_shim(shims, adapters.worker_for(model), env, wt)
         if adapter_fn is None:
             local_args['stop_callback'] = sb.cancel
         result = fn(model=model, worktree=wt, prompt=prompt,

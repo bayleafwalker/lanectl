@@ -905,6 +905,8 @@ def execute(c: Claim, log: EventLog, adapter_fn=None, *, lease_guard=None,
                 cancel_event=cancel_event,
             )
         else:
+            if shims and adapter_fn is None and c.worker in ("opencode", "codex", "claude"):
+                sandboxing.require_shim(shims, c.worker, env, wt)
             res = fn(model=c.model, worktree=wt, prompt=prompt,
                  status_file=runs / f"{c.attempt_id}.json", timeout_s=lane.timeout_s,
                  external=c.model in lane.external_models, env=env,
