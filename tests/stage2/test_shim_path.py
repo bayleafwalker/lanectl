@@ -67,6 +67,7 @@ def test_require_shim(host, tmp_path):
     (shims / "opencode").unlink()
     with pytest.raises(ValueError, match="outside the sandbox"):
         sandbox.require_shim(shims, "opencode", env, tmp_path)
+    sandbox.require_shim(shims, "opencode", {"PATH": str(shims)}, tmp_path)  # nothing would start
 
 
 def test_runner_does_not_start_a_worker_without_its_shim(estate, tmp_path, monkeypatch):
@@ -74,6 +75,8 @@ def test_runner_does_not_start_a_worker_without_its_shim(estate, tmp_path, monke
     lane = Path(os.environ["LANECTL_HOME"]) / "governance" / "lanes" / "implement.toml"
     lane.write_text(lane.read_text().replace('"scripted/model" = 1.0', '"opencode-go/deepseek-v4.1-flash" = 1.0'))
     release("add-sub", seed.SUB_TEST)
+    _exe(tmp_path / "bin" / "opencode", "exit 0\n")  # installed, but no shim gets written
+    monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}")
     empty = tmp_path / "no-shims"
     empty.mkdir()
     monkeypatch.setattr(sandbox.Sandbox, "shim_dir", lambda self, dest, tools: empty)

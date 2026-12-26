@@ -126,14 +126,17 @@ class Sandbox:
 
 
 def require_shim(shims: Path, tool: str, env: dict, cwd: Path) -> None:
-    """Refuse to start *tool* unless what a launcher would run from *cwd* is its sandbox shim."""
+    """Refuse to start *tool* if a launcher would run anything but its sandbox shim from *cwd*.
+
+    A tool that is not installed passes: nothing starts, and the launcher reports it.
+    """
     if not shims.is_absolute():
         raise ValueError(f"refusing to start {tool}: sandbox shim directory {shims} is not an absolute path")
     path = os.pathsep.join(os.path.join(cwd, entry) for entry in os.get_exec_path(env))
     found = shutil.which(host_opencode(path) if tool == "opencode" else tool, path=path)
-    if found is None or Path(found).parent != shims:
+    if found is not None and Path(found).parent != shims:
         raise ValueError(f"refusing to start {tool} outside the sandbox: "
-                         f"{found or 'nothing'} would be started, not the shim in {shims}")
+                         f"{found} would be started, not the shim in {shims}")
 
 
 def from_lane(raw: dict, writable: tuple[str, ...], timeout_s: int, *, attempt_id=None) -> Sandbox:
