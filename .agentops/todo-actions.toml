@@ -1,0 +1,9 @@
+schema = "agentops-todo-actions/v1"
+
+[actions.release]
+effect = "Publishes the version on main as a GitHub release and installs it as this user's lanectl tool, after asking once."
+way_back = "The script prints the command that reinstalls the previous version. A published release stays until it is removed by hand."
+run = ["python3", "@/scripts/release.py", "go"]
+check = ["python3", "@/scripts/release.py", "check"]
+check_seconds = 180
+needs_terminal = true
