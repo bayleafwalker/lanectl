@@ -1,27 +1,32 @@
 """Carry on by itself after a subscription usage limit (``lanectl resume``).
 
-State is a projection of the event log, so it survives restarts:
+State is a projection of two append-only files, so it survives restarts. The event log gets
+no new event types, so an earlier lanectl still reads it:
 
 - A waiting entry is an ``attempt.finished`` with a ``limit``. The stopped item is parked,
-  so no ordinary admission takes it.
-- Permission is given beforehand, either on the claim (``--resume-after-limit``) or by
-  ``lanectl resume allow``. One automatic start uses it up, by recording the new claim.
-- Anything another actor records for the item afterwards ends the wait.
+  so no ordinary admission takes it. A start is an ``item.claimed`` with
+  ``resumes_attempt_id``; that one record also uses the permission up.
+- ``resume.jsonl`` beside the log holds permissions, cancellations and the few facts only
+  this module needs. A line that cannot be read counts as a cancellation of everything.
 
-A start is a new attempt of the same release revision, model and lane revision, from the
-same base commit. Nothing here calls a provider to ask about allowance.
+A start is a new attempt of the same release, model, lane and repository settings, from the
+same base commit, with the same subscription sign-in. If any of that is in doubt, nothing
+starts and the entry says why. Nothing here calls a provider.
 """
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import os
+import subprocess
 import sys
 import time
 from datetime import datetime, timezone
+from pathlib import Path
 
-from . import allowance, limits, render
-from .events import project_items
+from . import allowance, limits, render, signin
+from .events import EventLog, project_items
 
 SCHEMA = "lanectl.resume/v1"
 #: Never start sooner than this after a stop, whatever a message or reading says.
@@ -32,39 +37,97 @@ AFTER_RESET_S = 60
 GIVE_UP_S = 8 * 86400
 #: Unattended starts per release: (period in seconds, most starts).
 START_LIMITS = ((5 * 3600, 2), (7 * 86400, 6))
-#: Variables that make a provider's CLI bill per use instead of using the subscription.
-PAID = {"anthropic": ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK",
-                      "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"),
-        "codex": ("OPENAI_API_KEY", "CODEX_API_KEY")}
-_SIGN_IN = {"anthropic": ("CLAUDE_CONFIG_DIR", "~/.claude"), "codex": ("CODEX_HOME", "~/.codex"),
-            "opencode": ("XDG_DATA_HOME", "~/.local/share")}
 
 WAITING, DUE, PERSON = "waiting", "due", "needs you"
 CONTINUED, CANCELLED, SUPERSEDED = "continued", "cancelled", "taken over"
-OPEN = (WAITING, DUE, PERSON)
+ALLOWED, NOT_COVERED = "allowed", "not covered"
+OPEN = (WAITING, DUE, PERSON, ALLOWED, NOT_COVERED)
 
 
 def clock() -> float:
     return time.time()
 
 
-def binding(provider: str) -> str:
-    """Which sign-in this process would use; a digest, so no path is stored."""
-    name, default = _SIGN_IN[provider]
-    where = os.path.expanduser(os.environ.get(name) or default)
-    return hashlib.sha256(f"{allowance.account_label()}\0{where}".encode()).hexdigest()[:16]
+def work_digest(rel, lane, repo) -> str:
+    """Everything that says what the work is and what an attempt at it may do."""
+    release = dataclasses.asdict(rel)
+    folder = Path(release.pop("release_dir") or ".") / "files"
+    files = {}
+    for name in rel.acceptance.files:
+        try:
+            files[name] = hashlib.sha256((folder / name).read_bytes()).hexdigest()
+        except OSError:
+            files[name] = None
+    whole = [release, files, dataclasses.asdict(lane), dataclasses.asdict(repo) if repo else None]
+    return hashlib.sha256(json.dumps(whole, sort_keys=True, default=str).encode()).hexdigest()
 
 
-def stop_record(model: str, outcome: str, exit_code: int, provider_error: str | None) -> dict | None:
+def stop_record(model: str, result, repo: Path, base_sha: str) -> dict | None:
     """The ``limit`` payload of an attempt stopped by a subscription limit, else None."""
     provider = limits.provider_of(model)
-    if provider is None or outcome != "failed" or exit_code in (124, 130) \
-            or not limits.is_limit(provider_error):
+    if provider is None or result.outcome != "failed" or result.exit_code in (124, 130) \
+            or not limits.is_limit(result.provider_error, result.error_type):
         return None
     now = clock()
-    reset, assumed = limits.reset_time(provider_error, now)
-    return {"provider": provider, "account": allowance.account_label(), "binding": binding(provider),
-            "stopped_at": now, "reset_at": reset, "zone_assumed": assumed}
+    reset, assumed, guessed = limits.reset_of(result.provider_error or "", result.error_type,
+                                              result.retry_after_ms, now)
+    return {"provider": provider, "account": allowance.account_label(),
+            "signin": signin.current(provider, repo, base_sha),
+            "stopped_at": now, "reset_at": reset, "zone_assumed": assumed, "guessed": guessed}
+
+
+# --- the side file ---------------------------------------------------------------------------
+
+def _side(log) -> Path:
+    return log.path.with_name("resume.jsonl")
+
+
+def _records(log) -> list[dict]:
+    try:
+        text = _side(log).read_text(encoding="utf-8", errors="replace")
+    except FileNotFoundError:
+        return []
+    records = []
+    for line in text.splitlines():
+        try:
+            record = json.loads(line)
+            if record["kind"] not in ("allow", "cancel", "launched", "rescheduled", "handed"):
+                raise ValueError
+            record["after"] = int(record["after"])
+        except (ValueError, KeyError, TypeError):
+            record = {"kind": "cancel", "release": None, "after": None}     # unreadable: fail closed
+        records.append(record)
+    # When it was written is unknown: take the latest it can have been.
+    latest = sys.maxsize
+    for record in reversed(records):
+        latest = record["after"] = latest if record["after"] is None else record["after"]
+    return records
+
+
+def _write(log, events: list[dict], kind: str, release: str | None, **data) -> None:
+    """Append one record, placed after the events seen. Call inside ``log.locked()``."""
+    path = _side(log)
+    line = json.dumps({"kind": kind, "release": release, "after": len(events), **data}, sort_keys=True)
+    with open(path, "a+b") as fh:
+        if fh.tell():
+            fh.seek(-1, os.SEEK_END)
+            if fh.read(1) != b"\n":
+                line = "\n" + line
+        fh.write((line + "\n").encode())
+        fh.flush()
+        os.fsync(fh.fileno())
+
+
+def _merged(events: list[dict], records: list[dict]):
+    """``(position, event, record)`` of both files in the order things happened."""
+    pending, position = list(records), 0
+    for index in range(len(events) + 1):
+        while pending and (pending[0]["after"] <= index or index == len(events)):
+            yield position, None, pending.pop(0)
+            position += 1
+        if index < len(events):
+            yield position, events[index], None
+            position += 1
 
 
 # --- projection ------------------------------------------------------------------------------
@@ -80,59 +143,158 @@ def _takes_over(event: dict, attempt_id: str) -> bool:
     return kind == "item.parked" and data.get("attempt_id") != attempt_id
 
 
-def waits(events: list[dict]) -> list[dict]:
-    """The latest limit stop of every item, with what has happened to it since."""
+@dataclasses.dataclass
+class State:
+    waits: list[dict]
+    #: release -> permission not yet used: ``(work digest, how it was given)``
+    unused: dict[str, tuple[str | None, str]]
+    #: release -> position of the last cancellation; None stands for all releases
+    cancelled: dict
+    claimed: dict[str, int]      # attempt -> position of its claim
+
+
+def project(events: list[dict], records: list[dict]) -> State:
     found: dict[str, dict] = {}
     claims: dict[str, dict] = {}
-    allowed: dict[str, int] = {}
+    of_item: dict[str, str] = {}
+    claimed: dict[str, int] = {}
+    finished: set[str] = set()
+    cancelled: dict = {}
     used: dict[str, int] = {}
+    allows: dict[str, tuple[int, dict]] = {}
     launched: dict[str, list[float]] = {}
     latched: set[str] = set()
-    for position, event in enumerate(events):
-        kind, data, item = event["type"], event["data"], event.get("item_id")
-        if kind == "resume.allowed":
-            release = data["release_id"]
-            allowed[release] = position
-            if data["by"] == "person":       # only a person clears the start limit
-                latched.discard(release)
-                launched.pop(release, None)
-                if found.get(release, {}).get("closed_by_limit"):
-                    del found[release]["closed"], found[release]["closed_by_limit"]
+    for position, event, record in _merged(events, records):
+        if record is not None:
+            kind, release = record["kind"], record["release"]
+            wait = found.get(release)
+            if kind == "cancel":
+                cancelled[release] = position
+            elif kind == "allow":
+                allows[release] = position, record
+                if record["by"] == "person":       # only a person clears the start limit
+                    latched.discard(release)
+                    launched.pop(release, None)
+                if wait and (record["by"] == "person" or not wait.get("latch")):
+                    wait.pop("closed", None)
+            elif kind == "launched":
+                launched.setdefault(release, []).append(record["at"])
+            elif kind == "handed":
+                if record.get("latch"):
+                    latched.add(release)
+                if wait and wait["attempt_id"] == record["attempt"]:
+                    wait["closed"], wait["latch"] = record["reason"], bool(record.get("latch"))
+            elif kind == "rescheduled" and wait and wait["attempt_id"] == record["attempt"]:
+                wait["reset_at"], wait["zone_assumed"], wait["guessed"] = record["at"], False, False
             continue
+        kind, data, item = event["type"], event["data"], event.get("item_id")
         if item is None:
             continue
-        wait = found.get(item)
         if kind == "item.claimed":
             claims[data["attempt_id"]] = data
+            of_item[data["attempt_id"]] = item
+            claimed[data["attempt_id"]] = position
             if data.get("resumes_attempt_id"):
                 used[item] = position
-        if kind == "resume.recorded":
-            outcome = data["outcome"]
-            if outcome == "launched":
-                launched.setdefault(item, []).append(data["at"])
-            if data.get("latch"):
-                latched.add(item)
-            if wait and wait["attempt_id"] == data["attempt_id"]:
-                if outcome == "rescheduled":
-                    wait["reset_at"], wait["zone_assumed"] = data["at"], False
-                elif outcome in ("cancelled", "handed"):
-                    wait["closed"] = outcome, data["reason"]
-                    wait["closed_by_limit"] = bool(data.get("latch"))
-            continue
-        if kind == "attempt.finished" and isinstance(data.get("limit"), dict):
-            claim = claims.get(data["attempt_id"])
-            if claim is not None:
+        elif kind == "attempt.finished":
+            finished.add(data["attempt_id"])
+            if isinstance(data.get("limit"), dict) and data["attempt_id"] in claims:
                 found[item] = {**data["limit"], "item_id": item, "attempt_id": data["attempt_id"],
-                               "claim": claim, "message": data.get("provider_error", "")}
-            continue
+                               "claim": claims[data["attempt_id"]], "message": data.get("provider_error", "")}
+                continue
+        wait = found.get(item)
         if wait and "after" not in wait and _takes_over(event, wait["attempt_id"]):
             wait["after"] = event
-    for item, wait in found.items():
-        wait["permitted"] = bool(wait["claim"].get("resume_permission")) \
-            or allowed.get(item, -1) > used.get(item, -1)
-        wait["starts"] = launched.get(item, [])
-        wait["latched"] = item in latched
-    return sorted(found.values(), key=lambda w: (w["stopped_at"], w["item_id"]))
+
+    def stop_of(release: str) -> int:
+        return max(cancelled.get(release, -1), cancelled.get(None, -1))
+
+    unused = {release: (record["digest"], f"allowed by a {record['by']}")
+              for release, (position, record) in allows.items()
+              if position > max(stop_of(release), used.get(release, -1))}
+    for release, wait in found.items():
+        attempt = wait["attempt_id"]
+        permit = unused.get(release)
+        if permit is None and wait["claim"].get("resume_permission") and claimed[attempt] > stop_of(release):
+            permit = wait["claim"].get("work_digest"), "given to the run"
+        wait["permit"] = permit
+        wait["cancelled"] = stop_of(release) > claimed[attempt] and release not in unused
+        wait["starts"] = launched.get(release, [])
+        wait["latched"] = release in latched
+    # A run's permission on an attempt that is still going counts as given, and is shown.
+    for attempt, data in claims.items():
+        release = of_item[attempt]
+        if data.get("resume_permission") and attempt not in finished and release not in unused \
+                and claimed[attempt] > stop_of(release):
+            unused[release] = data.get("work_digest"), f"given to the run; {attempt} is open"
+    waits = sorted(found.values(), key=lambda w: (w["stopped_at"], w["item_id"]))
+    return State(waits, unused, cancelled, claimed)
+
+
+def _state(log, events: list[dict] | None = None) -> State:
+    return project(log.read() if events is None else events, _records(log))
+
+
+def waits(log) -> list[dict]:
+    return _state(log).waits
+
+
+class Context:
+    """The releases and settings as they are now."""
+
+    def __init__(self, events: list[dict]):
+        from .config import load_releases, load_repos
+
+        self.events = events
+        self.releases = {rel.id: rel for rel in load_releases()}
+        self.repos = load_repos()
+
+    def current(self, release: str, lane_name: str):
+        """``(release, lane as an attempt would get it, repository)``; raises when unclear."""
+        from . import delivery_policy
+        from .config import load_lane
+
+        rel = self.releases[release]
+        lane = load_lane(lane_name)
+        bound = delivery_policy.resolve(self.events, release)
+        if bound is not None:
+            lane = delivery_policy.effective_lane(bound, lane)
+        return rel, lane, self.repos[rel.repo]
+
+
+def _changed(ctx: Context, wait: dict) -> str | None:
+    """Why a new attempt would not be the same work with the same permissions."""
+    from . import delivery_policy, specification
+    from .ready import eligible_models
+
+    claim, release = wait["claim"], wait["item_id"]
+    if release not in ctx.releases or ctx.releases[release].draft:
+        return "the release is withdrawn"
+    try:
+        rel, lane, repo = ctx.current(release, claim["lane"])
+    except Exception as exc:
+        return f"the release's settings cannot be read ({type(exc).__name__})"
+    if delivery_policy.resolve(ctx.events, release) != claim.get("effective_policy") \
+            or claim.get("work_digest") != work_digest(rel, lane, repo):
+        return "the release, its acceptance, the lane or the repository settings changed since the stop"
+    if specification.implementation_models(rel, eligible_models(rel, lane, repo)).get(claim["model"], 0) <= 0:
+        return f"{claim['model']} is no longer eligible for it"
+    if lane.sandbox.get("mode") == "appservice":
+        return "appservice attempts are not continued automatically"
+    if wait["permit"] and wait["permit"][0] != claim["work_digest"]:
+        return "what was allowed differs from what was stopped; `lanectl resume allow` again"
+    return None
+
+
+def _sign_in(ctx: Context, wait: dict) -> str | None:
+    """Why this process must not start it: it might pay, or sign in as someone else."""
+    repo = ctx.repos[ctx.releases[wait["item_id"]].repo]
+    now = signin.current(wait["provider"], repo.path, wait["claim"]["base_sha"])
+    if "refused" in now:
+        return f"not starting: {now['refused']}"
+    if now != wait["signin"] or allowance.account_label() != wait["account"]:
+        return "not starting: a different account is signed in"
+    return None
 
 
 def _readings(wait: dict) -> list[dict]:
@@ -141,31 +303,27 @@ def _readings(wait: dict) -> list[dict]:
             for r in doc["records"]]
 
 
-def _environment(wait: dict) -> str | None:
-    """Why this process must not start it: it would pay, or sign in as someone else."""
-    provider = wait["provider"]
-    paid = [name for name in PAID.get(provider, ()) if os.environ.get(name)]
-    if paid:
-        return f"{paid[0]} is set here; not starting on paid API credit"
-    if binding(provider) != wait["binding"]:
-        return "this process would use a different account or sign-in"
-    return None
-
-
-def assess(wait: dict, others: list[dict], now: float) -> tuple[str, str, float | None]:
+def assess(ctx: Context, wait: dict, others: list[dict], now: float) -> tuple[str, str, float | None]:
     """``(state, why, until)`` of one entry. ``until`` is None when it is not known."""
     after = wait.get("after")
     if after is not None:
         if after["type"] == "item.claimed" and after["data"].get("resumes_attempt_id") == wait["attempt_id"]:
             return CONTINUED, f"continued as {after['data']['attempt_id']}", None
         return SUPERSEDED, f"{after['type']} was recorded for it", None
+    if wait["cancelled"]:
+        return CANCELLED, "cancelled; it stays parked", None
     if "closed" in wait:
-        outcome, reason = wait["closed"]
-        return (CANCELLED if outcome == "cancelled" else PERSON), reason, None
+        return PERSON, wait["closed"], None
     if wait["latched"]:
         return PERSON, "too many automatic starts; `lanectl resume allow` on a terminal clears it", None
-    if not wait["permitted"]:
+    if wait["permit"] is None:
         return PERSON, "no permission to continue by itself (lanectl resume allow)", None
+    if "account" not in wait["signin"]:
+        return PERSON, f"the sign-in at the stop was not clear: {wait['signin']['refused']}", None
+    if wait["guessed"] and wait["claim"].get("resumes_attempt_id"):
+        return PERSON, "stopped again and the provider gave no reset time", None
+    if changed := _changed(ctx, wait):
+        return PERSON, changed, None
     stopped, provider = wait["stopped_at"], wait["provider"]
     if now < stopped - allowance.SKEW_S:
         return WAITING, "the clock is behind the time of the stop", wait["reset_at"]
@@ -190,83 +348,114 @@ def assess(wait: dict, others: list[dict], now: float) -> tuple[str, str, float 
         if reset is None:
             return WAITING, f"{provider} usage limit; reset time unknown", None
         if now < reset + AFTER_RESET_S:
-            zone = ", time zone assumed UTC" if wait["zone_assumed"] else ""
-            return WAITING, f"{provider} usage limit{zone}", reset
+            note = ", time zone assumed UTC" if wait["zone_assumed"] else ""
+            note = ", reset guessed from the window's length" if wait["guessed"] else note
+            return WAITING, f"{provider} usage limit{note}", reset
     if now < stopped + MIN_WAIT_S:
         return WAITING, f"{provider} usage limit; too soon after the stop", stopped + MIN_WAIT_S
-    refused = _environment(wait)
-    if refused:
+    if refused := _sign_in(ctx, wait):
         return WAITING, refused, reset
     return DUE, "allowance has room" if early else f"{provider} reset has passed", reset
 
 
-def entries(events: list[dict], now: float) -> list[dict]:
-    found = waits(events)
+def _not_covered(events: list[dict]) -> list[dict]:
+    """Parked Codex failures: they may be limits, which lanectl cannot tell."""
     rows = []
-    for wait in found:
-        state, why, until = assess(wait, found, now)
-        rows.append({"release": wait["item_id"], "attempt": wait["attempt_id"], "state": state,
-                     "why": why, "since": wait["stopped_at"], "until": until,
-                     "zone_assumed": wait["zone_assumed"], "permitted": wait["permitted"],
-                     "provider": wait["provider"], "message": wait["message"]})
+    for release, view in sorted(project_items(events).items()):
+        last = view.attempts[-1] if view.attempts else {}
+        if view.state == "parked" and str(last.get("model")).startswith("gpt-") \
+                and (last.get("finished") or {}).get("outcome") == "failed":
+            rows.append(_row(release, last["attempt_id"], NOT_COVERED,
+                             "Codex usage limits are not recognised; treated as an ordinary failure"))
     return rows
+
+
+def _row(release, attempt, state, why, **more) -> dict:
+    return {"release": release, "attempt": attempt, "state": state, "why": why, "since": None,
+            "until": None, "zone_assumed": False, "permitted": False, **more}
+
+
+def entries(log, events: list[dict], now: float) -> list[dict]:
+    state = _state(log, events)
+    rows = []
+    ctx = Context(events) if state.waits else None
+    for wait in state.waits:
+        status, why, until = assess(ctx, wait, state.waits, now)
+        rows.append(_row(wait["item_id"], wait["attempt_id"], status, why, since=wait["stopped_at"],
+                         until=until, zone_assumed=wait["zone_assumed"],
+                         permitted=wait["permit"] is not None and not wait["cancelled"],
+                         provider=wait["provider"], message=wait["message"]))
+    listed = {r["release"] for r in rows if r["state"] in OPEN}
+    items = project_items(events) if state.unused else {}
+    for release, (_, how) in sorted(state.unused.items()):
+        if release not in listed and (release not in items or items[release].state != "landed"):
+            rows.append(_row(release, None, ALLOWED, f"may continue once after a usage limit ({how})",
+                             permitted=True))
+    return rows + _not_covered(events)
 
 
 # --- starting --------------------------------------------------------------------------------
 
-def _note(log, wait: dict, outcome: str, reason: str, **extra) -> None:
-    log.append("resume.recorded", {"attempt_id": wait["attempt_id"], "outcome": outcome,
-                                   "reason": reason, **extra}, item_id=wait["item_id"])
+def _on_main(rel, repo) -> tuple[str | None, bool]:
+    """``(reason not to start, whether to try again)``: the work may have landed by hand."""
+    from .config import match
+
+    def git(*args):
+        return subprocess.run(["git", "-C", str(repo.path), *args], capture_output=True, text=True,
+                              stdin=subprocess.DEVNULL, timeout=60,
+                              env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+
+    try:
+        refs = [f"refs/heads/{repo.main}"]
+        for remote in git("remote").stdout.split():
+            fetched = git("fetch", "-q", "--no-tags", remote, repo.main)
+            head = git("rev-parse", "--verify", "FETCH_HEAD")
+            if fetched.returncode or head.returncode:
+                return f"cannot fetch {repo.main} from {remote} to see whether the work landed", True
+            refs.append(head.stdout.strip())
+        for ref in refs:       # the local branch, then what each remote holds now
+            if git("merge-base", "--is-ancestor", rel.base_sha, ref).returncode:
+                return f"cannot tell what {repo.main} holds beyond the release's base", False
+            changed = git("diff", "--name-only", "--no-renames", "-z", rel.base_sha, ref)
+            subjects = git("log", "--format=%B", f"{rel.base_sha}..{ref}")
+            if changed.returncode or subjects.returncode:
+                return f"cannot compare {repo.main} with the release's base", False
+            touched = [p for p in changed.stdout.split("\0") if p and match(p, rel.scope_paths)]
+            if touched or rel.id in subjects.stdout:
+                return (f"{repo.main} changed since the release's base ({touched[0] if touched else rel.id});"
+                        " the work may be done: check, then rebase the release"), False
+    except (OSError, subprocess.TimeoutExpired):
+        return f"cannot inspect {repo.main}", True
+    return None, False
 
 
-def _orphan(events: list[dict], lane: str) -> tuple[str, dict] | None:
-    """``(claim, stop)`` of a resume claim whose runner died before the provider was asked."""
+def _open_resume_claims(events: list[dict], records: list[dict]) -> list[tuple[str, dict]]:
+    """``(release, claim)`` of resume claims whose runner died before the provider was asked."""
     from . import reap
 
     items = project_items(events)
-    by_attempt = {e["data"].get("attempt_id"): e["data"] for e in events if e["type"] == "item.claimed"}
+    asked = {r.get("claim") for r in records if r["kind"] == "launched"}
+    finished = {e["data"]["attempt_id"] for e in events if e["type"] == "attempt.finished"}
+    found = []
     for event in events:
         data = event["data"]
-        if event["type"] != "item.claimed" or not data.get("resumes_attempt_id") or data["lane"] != lane:
+        if event["type"] != "item.claimed" or not data.get("resumes_attempt_id"):
             continue
-        item, aid = event["item_id"], data["attempt_id"]
-        view = items[item]
-        if view.open_attempt is None or view.open_attempt["attempt_id"] != aid:
-            continue
-        # Launched, finished or already given to a person: not ours to repeat.
-        if any(e["type"] in ("attempt.finished", "resume.recorded")
-               and aid in (e["data"].get("attempt_id"), e["data"].get("claim")) for e in events):
+        view, aid = items[event["item_id"]], data["attempt_id"]
+        if view.open_attempt is None or view.open_attempt["attempt_id"] != aid or aid in asked | finished:
             continue
         unit = data.get("worker_unit")
-        if not reap.runner_dead(data.get("runner_process")) or not (unit is None or reap.unit_inactive(unit)):
-            continue
-        stopped = data["resumes_attempt_id"]
-        limit = next(e["data"]["limit"] for e in events if e["type"] == "attempt.finished"
-                     and e["data"]["attempt_id"] == stopped)
-        return aid, {**limit, "item_id": item, "attempt_id": stopped, "claim": by_attempt[stopped]}
-    return None
+        if reap.runner_dead(data.get("runner_process")) and (unit is None or reap.unit_inactive(unit)):
+            found.append((event["item_id"], data))
+    return found
 
 
-def _changed(events, wait: dict, rel, lane, repo) -> str | None:
-    """Why the new attempt would not be the same work with the same permissions."""
-    from . import delivery_policy, specification
-    from .ready import eligible_models
-
-    claim = wait["claim"]
-    if rel is None or rel.draft:
-        return "the release is withdrawn"
-    if (rel.revision, rel.base_sha) != (claim["release_revision"], claim["base_sha"]):
-        return "the release changed since the stop"
-    bound = delivery_policy.resolve(events, rel.id)
-    if bound is None or bound != claim.get("effective_policy") or lane.digest != claim["lane_digest"]:
-        return "the lane or delivery policy changed since the stop"
-    # Eligibility, not the retry rule: the same model is the point, whatever a retry would pick.
-    allowed = specification.implementation_models(rel, eligible_models(rel, lane, repo))
-    if allowed.get(claim["model"], 0) <= 0:
-        return f"{claim['model']} is no longer eligible for it"
-    if lane.sandbox.get("mode") == "appservice":
-        return "appservice attempts are not continued automatically"
-    return None
+def _stopped(events: list[dict], release: str, claim: dict) -> dict:
+    """The entry a resume claim answers, rebuilt for a start that was cut off."""
+    stopped = claim["resumes_attempt_id"]
+    by_type = {(e["type"], e["data"].get("attempt_id")): e["data"] for e in events}
+    return {**by_type["attempt.finished", stopped]["limit"], "item_id": release, "attempt_id": stopped,
+            "claim": by_type["item.claimed", stopped], "permit": None}
 
 
 def claim_next(log, lane_name: str, *, now: float | None = None, hold: dict | None = None):
@@ -276,58 +465,59 @@ def claim_next(log, lane_name: str, *, now: float | None = None, hold: dict | No
     """
     from . import adapters, delivery_policy, reap, runner
     from . import sandbox as sandboxing
-    from .config import load_lane, load_releases, load_repos
     from .ready import readiness
 
-    if not waits(log.read()):
-        return None          # nothing was ever stopped: leave the log as it is
-    repos, releases = load_repos(), load_releases()
-    by_id = {rel.id: rel for rel in releases}
     hold = {} if hold is None else hold
+    if not isinstance(log, EventLog) or not _state(log).waits:
+        return None          # nothing was ever stopped here: leave the log as it is
     now = clock() if now is None else now
     with log.locked():
-        runner.sync_releases(log, releases)
-        events = log.read()
-        lane_now = load_lane(lane_name)
+        ctx = Context(log.read())
+        runner.sync_releases(log, list(ctx.releases.values()))
+        ctx.events = events = log.read()
+        records = _records(log)
+        state = project(events, records)
         candidates = []
-        orphan = _orphan(events, lane_name)
-        if orphan:
-            if refused := _environment(orphan[1]):
-                hold[orphan[1]["item_id"]] = refused
+        for release, claim in _open_resume_claims(events, records):
+            cancel = max(state.cancelled.get(release, -1), state.cancelled.get(None, -1))
+            if claim["lane"] != lane_name or cancel > state.claimed[claim["attempt_id"]]:
+                continue
+            wait = _stopped(events, release, claim)
+            refused = _changed(ctx, wait) or _sign_in(ctx, wait)
+            if refused:
+                hold[release] = refused
             else:
-                candidates.append((orphan[1], orphan[0]))
-        found = waits(events)
-        for wait in found:
-            state = assess(wait, found, now)[0]
+                candidates.append((wait, claim["attempt_id"]))
+        for wait in state.waits:
+            status = assess(ctx, wait, state.waits, now)[0]
             answer, until = allowance.can_start(_readings(wait), now)
-            if state == WAITING and answer == "after" \
+            if status == WAITING and answer == "after" \
                     and (wait["reset_at"] is None or until > wait["reset_at"]):
                 # Keep the later reset, in case the reading is gone next time.
-                _note(log, wait, "rescheduled", "allowance is full until later", at=until)
-            if state == DUE and wait["claim"]["lane"] == lane_name:
+                _write(log, events, "rescheduled", wait["item_id"], attempt=wait["attempt_id"], at=until)
+            if status == DUE and wait["claim"]["lane"] == lane_name:
                 candidates.append((wait, None))
-        events = log.read()
         items = project_items(events)
         for wait, predecessor in candidates:
             item, claim = wait["item_id"], wait["claim"]
-            rel = by_id.get(item)
-            binding_ = delivery_policy.resolve(events, item)
-            try:
-                lane = delivery_policy.effective_lane(binding_, lane_now)
-            except (ValueError, KeyError, TypeError):
-                lane = lane_now
-            repo = repos.get(rel.repo) if rel else None
-            changed = _changed(events, wait, rel, lane, repo)
-            if changed:
-                _note(log, wait, "handed", changed, **({"claim": predecessor} if predecessor else {}))
-                continue
-            starts = next((w["starts"] for w in found if w["item_id"] == item), [])
+
+            def hand(reason: str, **more) -> None:
+                _write(log, events, "handed", item, attempt=wait["attempt_id"], reason=reason, **more)
+
+            starts = next((w["starts"] for w in state.waits if w["item_id"] == item), [])
             if any(sum(1 for at in starts if now - at < period) >= most for period, most in START_LIMITS):
-                _note(log, wait, "handed", "start limit reached", latch=True)
+                hand("start limit reached", latch=True)
+                continue
+            rel, lane, repo = ctx.current(item, lane_name)
+            reason, again = _on_main(rel, repo)
+            if reason:
+                hold[item] = reason
+                if not again:
+                    hand(reason)
                 continue
             running, today, unlanded = runner.cap_usage(events, items, lane.lane)
             daily = lane.caps.get("items_per_day")
-            reasons = readiness(rel, lane, repos)
+            reasons = readiness(rel, lane, ctx.repos)
             if runner._coordinated(rel.repo):
                 reasons.extend(runner._coordination_isolation(rel, lane, repo))
             if running - (predecessor is not None) >= lane.caps["concurrency"] \
@@ -349,12 +539,27 @@ def claim_next(log, lane_name: str, *, now: float | None = None, hold: dict | No
             log.append("item.claimed", {
                 "attempt_id": attempt_id, "resumes_attempt_id": wait["attempt_id"], **extra,
                 "lane": lane.lane, "lane_revision": lane.revision, "lane_digest": lane.digest,
-                "effective_policy": binding_, "model": claim["model"], "worker": worker,
+                "effective_policy": delivery_policy.resolve(events, item), "model": claim["model"],
+                "worker": worker, "work_digest": claim["work_digest"],
                 "release_revision": rel.revision, "base_sha": rel.base_sha, "prompt_feedback_version": 1,
                 "branch": f"lane/{attempt_id}", "runner_process": reap.process_identity(),
                 "worker_unit": unit if lane.sandbox.get("mode") == "systemd-run" else None}, item_id=item)
             runner.reserve_capacity(log, log.read(), rel, runner.provider_for(claim["model"]), attempt_id)
             return runner.Claim(rel, repo, lane, attempt_id, claim["model"], worker), wait
+    return None
+
+
+def launch(log, release: str, attempt_id: str, claim: dict) -> str | None:
+    """Last look before the provider is asked: record the start, or say why not."""
+    with log.locked():
+        events = log.read()
+        state = project(events, _records(log))
+        if max(state.cancelled.get(release, -1), state.cancelled.get(None, -1)) > state.claimed[attempt_id]:
+            return "cancelled before the start"
+        wait = _stopped(events, release, claim)
+        if refused := _sign_in(Context(events), wait):
+            return refused
+        _write(log, events, "launched", release, attempt=wait["attempt_id"], claim=attempt_id, at=clock())
     return None
 
 
@@ -382,58 +587,106 @@ def _when(value: float | None) -> str:
 
 def format_rows(rows: list[dict]) -> list[str]:
     if not rows:
-        return ["Nothing is waiting for a usage limit."]
+        return ["Nothing is waiting for a usage limit, and no permission is given."]
     out = []
     for r in rows:
-        out.append(f"{r['state']:10} {r['release']}  since {_when(r['since'])}  until {_when(r['until'])}"
-                   + (" (zone assumed)" if r["until"] and r["zone_assumed"] else ""))
-        out.append(f"           {r['why']}")
+        line = f"{r['state']:11} {r['release']}"
+        if r["since"] is not None:
+            line += (f"  since {_when(r['since'])}  until {_when(r['until'])}"
+                     + (" (zone assumed)" if r["until"] and r["zone_assumed"] else "")
+                     + ("  permission given" if r["permitted"] else ""))
+        out += [line, f"            {r['why']}"]
     return out
 
 
 def register(sub) -> dict:
     p = sub.add_parser("resume", help="work stopped by a usage limit: show, allow, cancel, start")
     p.add_argument("action", nargs="?", default="list", choices=("list", "allow", "cancel", "run"),
-                   help="default: list what waits, since when, until when and why")
+                   help="default: list what waits, since when, until when and why, and what is allowed")
     p.add_argument("releases", nargs="*", metavar="RELEASE", help="release ids for allow and cancel")
-    p.add_argument("--lane", default="implement", help="lane for run (default implement)")
-    p.add_argument("--all", action="store_true", help="list also continued, cancelled and taken-over work")
+    p.add_argument("--lane", default="implement", help="lane for allow and run (default implement)")
+    p.add_argument("--all", action="store_true",
+                   help="cancel: withdraw everything; list: also continued, cancelled and taken-over work")
     p.add_argument("--json", action="store_true", help=f'one object (schema "{SCHEMA}")')
     return {"resume": _cmd}
 
 
+def _known(args, ctx: Context) -> None:
+    unknown = [r for r in args.releases if r not in ctx.releases
+               and not any(e.get("item_id") == r for e in ctx.events)]
+    if unknown:
+        raise render.CliError(f"unknown release {unknown[0]}", fix="lanectl ready",
+                              code=3, slug="release_not_found")
+
+
+def _allow(args, log) -> int:
+    from . import runner
+
+    with log.locked():
+        ctx = Context(log.read())
+        runner.sync_releases(log, list(ctx.releases.values()))
+        ctx.events = log.read()
+        _known(args, ctx)
+        # A terminal is how a person is told from a program that retries in their name.
+        by = "person" if sys.stdin.isatty() else "program"
+        for release in args.releases:
+            try:
+                digest = work_digest(*ctx.current(release, args.lane))
+            except Exception as exc:
+                raise render.CliError(f"cannot read the settings of {release} ({type(exc).__name__})",
+                                      fix="lanectl ready", code=5, slug="release_unclear")
+            _write(log, ctx.events, "allow", release, by=by, digest=digest)
+            print(f"{release}: may continue once by itself after a usage limit")
+    return 0
+
+
+def _cancel(args, log) -> int:
+    from . import runner
+
+    with log.locked():
+        ctx = Context(log.read())
+        _known(args, ctx)
+        for release in (None,) if args.all else args.releases:
+            _write(log, ctx.events, "cancel", release)
+        records = _records(log)
+        # A start cut off before the provider was asked is closed, so that nothing reruns it.
+        for release, claim in _open_resume_claims(ctx.events, records):
+            if not args.all and release not in args.releases:
+                continue
+            aid = claim["attempt_id"]
+            log.append("attempt.finished", {"attempt_id": aid, "outcome": "failed", "exit_code": -1,
+                       "head_sha": "", "elapsed_s": 0.0, "escalation_reason": "cancelled"}, item_id=release)
+            runner.reconcile_capacity(log, log.read(), aid, actual=None, outcome="recovered", item_id=release)
+            rel = ctx.releases.get(release)
+            runner.record_decision(log, item_id=release, attempt_id=aid, model=claim["model"],
+                                   worker=claim["worker"], task_class=rel.task_class if rel else "unknown",
+                                   size=rel.size if rel else "S", dec="parked",
+                                   reasons=["cancelled by `lanectl resume cancel`"], follow="park", gates={})
+        items = project_items(log.read())
+    for release in ["everything"] if args.all else args.releases:
+        running = release in items and items[release].open_attempt
+        print(f"{release}: cancelled; permission withdrawn"
+              + ("; the attempt now open is not stopped, but will not be continued" if running else ""))
+    return 0
+
+
 def _cmd(args, log) -> int:
-    if (args.action in ("allow", "cancel")) != bool(args.releases):
-        raise render.CliError("allow and cancel take release ids; list and run take none",
+    wants = args.action == "allow" or args.action == "cancel" and not args.all
+    if wants != bool(args.releases):
+        raise render.CliError("allow takes release ids; cancel takes release ids or --all; list and run take none",
                               fix="lanectl resume --help", code=2, slug="usage")
+    if args.action != "list" and not isinstance(log, EventLog):
+        raise render.CliError("resume works only with the local event log", code=5, slug="resume_backend")
     if args.action == "run":
         for line in run(log, args.lane) or ["nothing to continue"]:
             print(line)
         return 0
     if args.action == "allow":
-        from .config import load_releases
-        known = {rel.id for rel in load_releases()}
-        unknown = [r for r in args.releases if r not in known]
-        if unknown:
-            raise render.CliError(f"unknown release {unknown[0]}", fix="lanectl ready",
-                                  code=3, slug="release_not_found")
-        # A terminal is how a person is told from a program that retries in their name.
-        by = "person" if sys.stdin.isatty() else "program"
-        for release in args.releases:
-            log.append("resume.allowed", {"release_id": release, "by": by})
-            print(f"{release}: may continue once by itself after a usage limit")
-        return 0
+        return _allow(args, log)
     if args.action == "cancel":
-        with log.locked():
-            found = {w["item_id"]: w for w in waits(log.read()) if "after" not in w}
-            missing = [r for r in args.releases if r not in found]
-            for release in args.releases:
-                if release in found:
-                    _note(log, found[release], "cancelled", "cancelled by `lanectl resume cancel`")
-                    print(f"{release}: cancelled; it stays parked")
-        for release in missing:
-            print(f"{release}: nothing is waiting", file=sys.stderr)
-        return 3 if missing else 0
-    rows = [r for r in entries(log.read(), clock()) if args.all or r["state"] in OPEN]
+        return _cancel(args, log)
+    events = log.read()
+    rows = entries(log, events, clock()) if isinstance(log, EventLog) else _not_covered(events)
+    rows = [r for r in rows if args.all or r["state"] in OPEN]
     print(json.dumps({"schema": SCHEMA, "entries": rows}) if args.json else "\n".join(format_rows(rows)))
     return 0

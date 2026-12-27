@@ -476,6 +476,7 @@ def admit(lane_name: str, log: EventLog, only: str | None = None, *,
                 "attempt_id": attempt_id, "lane": lane.lane, "lane_revision": lane.revision,
                 "lane_digest": lane.digest, "effective_policy": binding, "model": model, "worker": worker,
                 "release_revision": rel.revision, "base_sha": rel.base_sha,
+                "work_digest": resume.work_digest(rel, lane, repos[rel.repo]),
                 "prompt_feedback_version": 1,
                 **({"resume_permission": True} if resume_permission else {}),
                 "branch": f"lane/{attempt_id}", "runner_process": identity,
@@ -903,12 +904,13 @@ def execute(c: Claim, log: EventLog, adapter_fn=None, *, lease_guard=None,
     main_before = _main_fingerprint(repo)
     started = time.monotonic()
     fn = adapter_fn or adapters.ADAPTERS[c.worker]
+    not_started = None
     if claim is not None and claim.get("resumes_attempt_id"):
-        log.append("resume.recorded", {"attempt_id": claim["resumes_attempt_id"], "outcome": "launched",
-                   "reason": "provider about to be asked", "claim": c.attempt_id, "at": resume.clock()},
-                   item_id=rel.id)
+        not_started = resume.launch(log, rel.id, c.attempt_id, claim)
+    if not_started:
+        fn = lambda **kw: adapters.AdapterResult("failed", 130, not_started, None)
     try:
-        if sb.mode == "appservice":
+        if sb.mode == "appservice" and not not_started:
             from .adapters_opencode import run_appservice_opencode
 
             res = run_appservice_opencode(
@@ -917,7 +919,7 @@ def execute(c: Claim, log: EventLog, adapter_fn=None, *, lease_guard=None,
                 cancel_event=cancel_event,
             )
         else:
-            if shims and adapter_fn is None and c.worker in ("opencode", "codex", "claude"):
+            if shims and adapter_fn is None and not not_started and c.worker in ("opencode", "codex", "claude"):
                 sandboxing.require_shim(shims, c.worker, env, wt)
             res = fn(model=c.model, worktree=wt, prompt=prompt,
                  status_file=runs / f"{c.attempt_id}.json", timeout_s=lane.timeout_s,
@@ -937,7 +939,7 @@ def execute(c: Claim, log: EventLog, adapter_fn=None, *, lease_guard=None,
     breach = main_changed and sb.mode == "none"
     # a worker may leave build junk; collect only what git would track
     head = _commit_all(wt, f"lane(attempt): {c.attempt_id} [{c.model}]")
-    limit = None if breach else resume.stop_record(c.model, res.outcome, res.exit_code, res.provider_error)
+    limit = None if breach else resume.stop_record(c.model, res, repo.path, rel.base_sha)
     error = {"provider_error": res.provider_error[:500]} if res.provider_error else {}
     log.append("attempt.finished", {**error, **({"limit": limit} if limit else {}), "attempt_id": c.attempt_id, "outcome": res.outcome,
                "exit_code": res.exit_code, "head_sha": head, "seed_sha": seed_sha,
@@ -964,7 +966,7 @@ def execute(c: Claim, log: EventLog, adapter_fn=None, *, lease_guard=None,
         res = adapters.AdapterResult("failed", res.exit_code, res.final_tail, None)
         gates = {}
         head = seed_sha   # never gate or land work produced during a breach
-    elif limit:
+    elif limit or not_started:
         gates = {}   # interrupted work is never judged; a new attempt redoes it
     elif res.outcome == "failed" and head == seed_sha:
         gates = {}   # nothing to gate; decide() classifies this as infra
@@ -982,7 +984,9 @@ def execute(c: Claim, log: EventLog, adapter_fn=None, *, lease_guard=None,
     if limit:   # parked, so that only `resume` or a person takes it again
         dec, follow = "rejected", "park"
         reasons = [f"infra: {limit['provider']} usage limit reached; see `lanectl resume`"]
-    elif res.outcome == "failed" and limits.looks_related(res.provider_error):
+    elif not_started:
+        dec, follow, reasons = "rejected", "park", [f"infra: {not_started}"]
+    elif res.outcome == "failed" and limits.looks_related(res.provider_error, res.error_type):
         reasons.append("provider error not recognised as a usage limit; treated as a failure")
     if lease_guard is not None:
         lease_guard.assert_active()

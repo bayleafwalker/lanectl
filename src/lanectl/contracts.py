@@ -70,18 +70,12 @@ EVENT_TYPES: dict[str, tuple[str, ...]] = {
     # (docs/plans/2026-11-10-stage3-gate-jobs-and-train-deploys.md).
     "train.deployed": ("train_id", "repo", "namespace", "passed", "expires_at"),
     "train.torn_down": ("train_id", "namespace", "reason", "passed"),
-    # v1 additive extension (2026-12-28): carrying on after a subscription usage limit. The
-    # wait itself is `attempt.finished` with a `limit`; a start is `item.claimed` with
-    # `resumes_attempt_id`.
-    "resume.allowed": ("release_id", "by"),
-    "resume.recorded": ("attempt_id", "outcome", "reason"),
 }
 LANE_DECISION_KINDS = ("dispatch", "rerun", "escalation", "allocation", "acceptance")
 LANE_DECISION_PHASES = ("proposed", "applied", "refused", "expired", "superseded")
 CAPACITY_BASES = ("measured", "estimated", "unknown")
 RECONCILE_OUTCOMES = ("completed", "recovered", "released")
 FIX_CLASSES = ("spec-gap", "model-error", "gate-gap")
-RESUME_OUTCOMES = ("launched", "rescheduled", "cancelled", "handed")
 TEARDOWN_REASONS = ("expired", "landed", "superseded", "deploy-failed", "manual")
 
 _ID = re.compile(r"^[a-z0-9][a-z0-9._-]{1,63}$")
@@ -154,10 +148,6 @@ def validate_event_parts(etype: str, data: dict, item_id: str | None) -> None:
             raise ContractError("progress judgment requires progress, remaining work, and reason")
     if etype == "decision.recorded" and data["decision"] not in DECISIONS:
         raise ContractError(f"bad decision {data['decision']!r}")
-    if etype == "resume.allowed" and data["by"] not in ("person", "program"):
-        raise ContractError("resume.allowed by must be person or program")
-    if etype == "resume.recorded" and data["outcome"] not in RESUME_OUTCOMES:
-        raise ContractError(f"bad resume outcome {data['outcome']!r}")
     if etype == "integrator.fix" and data["fix_class"] not in FIX_CLASSES:
         raise ContractError(f"bad fix_class {data['fix_class']!r}")
     if etype == "usage.recorded" and not isinstance(data["units"], dict):

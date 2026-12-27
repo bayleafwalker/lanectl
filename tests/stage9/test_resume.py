@@ -1,14 +1,37 @@
 """Carrying on after a usage limit: real event log and runner, scripted adapter, fake clock."""
+import argparse
+import json
+import os
+import shutil
+import subprocess
 import time
+from pathlib import Path
 
 import pytest
 
-from lanectl import adapters, allowance, resume, runner, status, tick
+from lanectl import adapters, allowance, resume, runner, signin, status, tick
 from lanectl.events import project_items
 from tests.seed.test_end_to_end import SUB_TEST, _no_sandbox, estate, scripted  # noqa: F401
 
 HOUR = 3600
 MODEL = "claude-test-model"
+ACCOUNT = {"oauthAccount": {"accountUuid": "invented-account", "organizationUuid": "invented-org"}}
+
+
+def invented_home(tmp_path, monkeypatch):
+    """A home with a Claude subscription sign-in and nothing else, made up for the test."""
+    home = tmp_path / "home-of-nobody"
+    (home / ".claude").mkdir(parents=True)
+    (home / ".claude.json").write_text(json.dumps(ACCOUNT))
+    (home / ".gitconfig").write_text("[user]\n name = t\n email = t@example.invalid\n")
+    for name in list(os.environ):
+        if name.startswith(("ANTHROPIC_", "CLAUDE_", "OPENCODE_", "XDG_", "GIT_CONFIG")) \
+                and name != "XDG_RUNTIME_DIR" or name == "LANECTL_ALLOWANCE_ACCOUNT":
+            monkeypatch.delenv(name)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(signin, "CLAUDE_MANAGED", str(tmp_path / "no-managed-settings.json"))
+    monkeypatch.setattr(signin, "OPENCODE_MANAGED", str(tmp_path / "no-managed-opencode"))
+    return home
 
 
 class Clock:
@@ -19,21 +42,22 @@ class Clock:
         return self.now
 
 
+def lane_file() -> Path:
+    return Path(os.environ["LANECTL_HOME"]) / "governance/lanes/implement.toml"
+
+
 @pytest.fixture
-def world(estate, monkeypatch):
-    import os
+def world(estate, tmp_path, monkeypatch):
     import re
-    from pathlib import Path
 
     _, release, log = estate
     _no_sandbox()
-    lane = Path(os.environ["LANECTL_HOME"]) / "governance/lanes/implement.toml"
+    lane = lane_file()
     text = lane.read_text()
     text = re.sub(r"(?m)^weights = \{.*\}$", f'weights = {{ "{MODEL}" = 1.0 }}', text)
     text = re.sub(r"(?m)^external_models = .*$", "external_models = []", text)
     lane.write_text(text.replace('delivery_policy = "legacy"', 'delivery_policy = "review-progress"'))
-    for name in (*resume.PAID["anthropic"], "LANECTL_ALLOWANCE_ACCOUNT", "CLAUDE_CONFIG_DIR"):
-        monkeypatch.delenv(name, raising=False)
+    invented_home(tmp_path, monkeypatch)
     clock = Clock()
     monkeypatch.setattr(resume, "clock", clock)
     release("item-a", SUB_TEST)
@@ -70,7 +94,17 @@ def claims(log, item="item-a"):
 
 
 def row(log, clock, item="item-a"):
-    return next(r for r in resume.entries(log.read(), clock.now) if r["release"] == item)
+    return next(r for r in resume.entries(log, log.read(), clock.now) if r["release"] == item)
+
+
+def command(log, action, *releases, everything=False):
+    return resume._cmd(argparse.Namespace(action=action, releases=list(releases), lane="implement",
+                                          all=everything, json=False), log)
+
+
+def allow(log, monkeypatch, item="item-a", person=False):
+    monkeypatch.setattr("sys.stdin.isatty", lambda: person, raising=False)
+    assert command(log, "allow", item) == 0
 
 
 def read_allowance(clock, used, resets_in, at=None):
@@ -121,13 +155,13 @@ def test_a_lane_that_retries_with_another_model_still_continues_with_the_same_on
     assert second["model"] == first["model"]
 
 
-def test_without_permission_a_person_is_asked_and_allow_starts_it_once(world):
+def test_without_permission_a_person_is_asked_and_allow_starts_it_once(world, monkeypatch):
     log, clock, _ = world
     stop(log, allowed=False)
     clock.now += 2 * HOUR
     assert run(log) == []
     assert row(log, clock)["state"] == "needs you"
-    log.append("resume.allowed", {"release_id": "item-a", "by": "program"})
+    allow(log, monkeypatch)
     assert "-> candidate" in run(log)[-1]
 
 
@@ -135,7 +169,7 @@ def test_an_ordinary_failure_is_never_a_limit(world):
     log, clock, _ = world
     out = stop(log, adapter=limited("API Error: 429 rate_limit_error"))
     assert "not recognised as a usage limit; treated as a failure" in out
-    assert resume.entries(log.read(), clock.now) == []
+    assert resume.entries(log, log.read(), clock.now) == []
 
 
 def test_second_limit_right_after_resuming_needs_a_person(world):
@@ -199,31 +233,159 @@ def test_a_reached_spending_limit_goes_to_a_person(world):
     assert run(log) == [] and row(log, clock)["state"] == "needs you"
 
 
-@pytest.mark.parametrize("action", ["cancel", "review", "release changed"])
-def test_cancelled_or_taken_over_work_is_left_alone(world, action):
-    import os
-    from pathlib import Path
-
+@pytest.mark.parametrize("action", ["review", "release changed"])
+def test_taken_over_work_is_left_alone(world, action):
     log, clock, _ = world
     stop(log)
-    attempt = claims(log)[0]["attempt_id"]
-    if action == "cancel":
-        assert resume._cmd(_args("cancel", ["item-a"]), log) == 0
-    elif action == "review":
+    if action == "review":
+        attempt = claims(log)[0]["attempt_id"]
         assert "continue" in runner.review_progress(log, attempt, "continue", "none", "all", "I take it")
     else:
         toml = Path(os.environ["LANECTL_HOME"]) / "backlog/item-a/release.toml"
         toml.write_text("revision = 2\n" + toml.read_text())
     clock.now += 2 * HOUR
     assert run(log) == [] and len(claims(log)) == 1
-    expected = {"cancel": "cancelled", "review": "taken over", "release changed": "taken over"}
-    assert row(log, clock)["state"] == expected[action]
+    assert row(log, clock)["state"] == "taken over"
 
 
-def _args(action, releases, **kw):
-    import argparse
+def edit_release(old, new):
+    toml = Path(os.environ["LANECTL_HOME"]) / "backlog/item-a/release.toml"
+    assert old in toml.read_text()
+    toml.write_text(toml.read_text().replace(old, new, 1))
 
-    return argparse.Namespace(action=action, releases=releases, lane="implement", all=False, json=False, **kw)
+
+def acceptance_file():
+    return next((Path(os.environ["LANECTL_HOME"]) / "backlog/item-a/files").rglob("test_acc_*.py"))
+
+
+@pytest.mark.parametrize("change", [
+    lambda: edit_release('paths = ["src/**", "tests/**"]', 'paths = ["**"]'),
+    lambda: edit_release('outcome = "implement it"', 'outcome = "do something else"'),
+    lambda: edit_release('size = "S"', 'size = "S"\nallow_deps = true'),
+    lambda: edit_release('size = "S"', 'size = "S"\nallow_test_edits = true'),
+    lambda: acceptance_file().write_text("def test_new():\n    pass\n"),
+    lambda: (Path(os.environ["LANECTL_HOME"]) / "governance/repos.toml").open("a").write('\nsetup_cmd = "true"\n'),
+], ids=["scope", "outcome", "deps", "test edits", "acceptance", "repo"])
+def test_changed_work_under_the_same_revision_is_not_started(world, monkeypatch, change):
+    log, clock, _ = world
+    stop(log)
+    change()
+    clock.now += 2 * HOUR
+    assert run(log) == [] and len(claims(log)) == 1
+    entry = row(log, clock)
+    assert entry["state"] == "needs you" and "changed since the stop" in entry["why"]
+    allow(log, monkeypatch, person=True)          # a new permission does not make it the same work
+    assert run(log) == []
+
+
+@pytest.mark.parametrize("path, text", [("src/calc.py", "# by hand\n"), ("elsewhere.txt", "item-a landed\n")])
+def test_work_that_may_have_landed_by_hand_is_not_redone(world, estate, path, text):
+    repo = estate[0]
+    log, clock, _ = world
+    stop(log)
+    with (repo / path).open("a") as fh:
+        fh.write(text)
+    subprocess.run(["git", "-C", repo, "add", "-A"], check=True)
+    subprocess.run(["git", "-C", repo, "commit", "-qm", f"by hand: {text}"], check=True)
+    clock.now += 2 * HOUR
+    assert "may be done" in run(log)[-1]
+    assert len(claims(log)) == 1 and row(log, clock)["state"] == "needs you"
+
+
+def test_work_landed_only_on_the_remote_is_seen_and_an_unreachable_one_waits(world, estate, tmp_path):
+    repo = estate[0]
+    log, clock, _ = world
+    stop(log)
+
+    def git(at, *args):
+        subprocess.run(["git", "-C", at, *args], check=True, capture_output=True)
+
+    bare, other = tmp_path / "forge.git", tmp_path / "other"
+    subprocess.run(["git", "clone", "-q", "--bare", repo, bare], check=True)
+    git(repo, "remote", "add", "origin", str(tmp_path / "not-there"))
+    clock.now += 2 * HOUR
+    assert "cannot fetch" in run(log)[-1] and row(log, clock)["state"] == "due"
+    git(repo, "remote", "set-url", "origin", str(bare))
+    subprocess.run(["git", "clone", "-q", bare, other], check=True)
+    (other / "src/calc.py").write_text("# landed by someone else\n")
+    git(other, "commit", "-qam", "by hand")
+    git(other, "push", "-q", "origin", "main")
+    assert "may be done" in run(log)[-1] and len(claims(log)) == 1
+
+
+@pytest.mark.parametrize("everything", [False, True])
+def test_after_a_cancel_nothing_starts(world, monkeypatch, everything, capsys):
+    log, clock, _ = world
+
+    def cancel():
+        assert command(log, "cancel", *([] if everything else ["item-a"]), everything=everything) == 0
+
+    # while the first attempt is still running
+    def cancelled_midway(**kw):
+        cancel()
+        return says(HOUR)(**kw)
+
+    stop(log, adapter=cancelled_midway)
+    clock.now += 2 * HOUR
+    assert run(log) == [] and row(log, clock)["state"] == "cancelled"
+    # a permission given and not yet used, shown until it is withdrawn
+    allow(log, monkeypatch, "item-b")
+    assert row(log, clock, "item-b")["state"] == "allowed"
+    assert command(log, "cancel", "item-b") == 0
+    assert not [r for r in resume.entries(log, log.read(), clock.now) if r["release"] == "item-b"]
+    stop(log, "item-b", allowed=False)
+    clock.now += 2 * HOUR
+    assert run(log) == []
+
+
+@pytest.mark.parametrize("when", ["waiting", "claimed, runner gone", "claimed, not yet asked"])
+def test_cancel_in_every_state_of_a_resumption(world, monkeypatch, when):
+    from lanectl import reap
+
+    log, clock, _ = world
+    stop(log)
+    clock.now += 2 * HOUR
+    claimed = None if when == "waiting" else resume.claim_next(log, "implement")
+    if when == "claimed, runner gone":
+        monkeypatch.setattr(reap, "runner_dead", lambda identity: True)
+    assert command(log, "cancel", "item-a") == 0
+    asked = []
+    if when == "claimed, not yet asked":
+        out = runner.execute(claimed[0], log, adapter_fn=lambda **kw: asked.append(1))
+        assert "cancelled before the start" in out
+    assert run(log, lambda **kw: asked.append(1)) == [] and asked == []
+    monkeypatch.setattr(reap, "runner_dead", lambda identity: True)
+    assert run(log, lambda **kw: asked.append(1)) == [] and asked == []
+    assert project_items(log.read())["item-a"].state == "parked" or when == "claimed, runner gone"
+
+
+def test_an_unreadable_side_line_cancels_instead_of_guessing(world, monkeypatch):
+    log, clock, _ = world
+    stop(log)
+    (log.path.parent / "resume.jsonl").write_text('{"kind": "allow", "torn')
+    clock.now += 2 * HOUR
+    assert run(log) == [] and row(log, clock)["state"] == "cancelled"
+    allow(log, monkeypatch)                       # asking again works
+    assert "-> candidate" in run(log)[-1]
+
+
+def test_the_event_log_keeps_to_the_types_earlier_versions_know(world, monkeypatch):
+    log, clock, _ = world
+    stop(log)
+    allow(log, monkeypatch)
+    command(log, "cancel", "item-b")
+    allow(log, monkeypatch)
+    clock.now += 2 * HOUR
+    assert run(log)
+    assert not [e for e in log.read() if e["type"].startswith("resume.")]
+
+
+def test_codex_work_is_listed_as_not_covered(world, capsys):
+    log, clock, _ = world
+    lane_file().write_text(lane_file().read_text().replace(MODEL, "gpt-test"))
+    stop(log, adapter=limited("You've hit your usage limit"))
+    assert command(log, "list") == 0
+    assert "Codex usage limits are not recognised" in capsys.readouterr().out
 
 
 def test_a_manual_start_beats_the_automatic_one(world):
@@ -236,17 +398,55 @@ def test_a_manual_start_beats_the_automatic_one(world):
     assert run(log) == [] and len(claims(log)) == 2
 
 
-@pytest.mark.parametrize("name, value", [("ANTHROPIC_API_KEY", "placeholder"),
-                                         ("CLAUDE_CONFIG_DIR", "/elsewhere"),
-                                         ("LANECTL_ALLOWANCE_ACCOUNT", "other")])
-def test_never_on_paid_credit_or_another_sign_in(world, monkeypatch, name, value):
+def settings(name: str, document: dict):
+    path = Path(os.environ["HOME"]) / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(document))
+
+
+SECRET = "invented-secret-value"
+
+
+@pytest.mark.parametrize("named, change", [
+    ("ANTHROPIC_API_KEY", lambda m: m.setenv("ANTHROPIC_API_KEY", SECRET)),
+    ("ANTHROPIC_BASE_URL", lambda m: m.setenv("ANTHROPIC_BASE_URL", SECRET)),
+    ("CLAUDE_CODE_OAUTH_TOKEN", lambda m: m.setenv("CLAUDE_CODE_OAUTH_TOKEN", SECRET)),
+    ("CLAUDE_CODE_USE_VERTEX", lambda m: m.setenv("CLAUDE_CODE_USE_VERTEX", "1")),
+    ("primaryApiKey", lambda m: settings(".claude.json", {**ACCOUNT, "primaryApiKey": SECRET})),
+    ("ANTHROPIC_AUTH_TOKEN", lambda m: settings(".claude/settings.json", {"env": {"ANTHROPIC_AUTH_TOKEN": SECRET}})),
+    ("apiKeyHelper", lambda m: settings(".claude/settings.local.json", {"apiKeyHelper": SECRET})),
+    ("ANTHROPIC_BEDROCK_BASE_URL", lambda m: settings(".claude.json",
+                                                     {**ACCOUNT, "env": {"ANTHROPIC_BEDROCK_BASE_URL": SECRET}})),
+    ("different account", lambda m: settings(".claude.json", {"oauthAccount": {"accountUuid": "someone-else"}})),
+    ("different account", lambda m: m.setenv("LANECTL_ALLOWANCE_ACCOUNT", "other")),
+    ("no subscription sign-in", lambda m: settings(".claude.json", {})),
+    ("cannot read", lambda m: (Path(os.environ["HOME"]) / ".claude.json").write_text("{torn")),
+    ("no subscription sign-in", lambda m: m.setenv("CLAUDE_CONFIG_DIR", "/nonexistent")),
+])
+def test_never_on_paid_access_or_another_sign_in(world, monkeypatch, named, change):
     log, clock, _ = world
     stop(log)
     clock.now += 2 * HOUR
-    monkeypatch.setenv(name, value)
-    assert run(log) == [] and row(log, clock)["state"] == "waiting"
-    monkeypatch.delenv(name)
+    saved = (Path(os.environ["HOME"]) / ".claude.json").read_text()
+    with monkeypatch.context() as changed:
+        change(changed)
+        assert run(log) == [] and len(claims(log)) == 1
+        entry = row(log, clock)
+        assert entry["state"] == "waiting" and named in entry["why"] and SECRET not in entry["why"]
+    shutil.rmtree(Path(os.environ["HOME"]) / ".claude")
+    (Path(os.environ["HOME"]) / ".claude.json").write_text(saved)
     assert run(log), "the permission was not used up by the refusal"
+    assert SECRET not in log.path.read_text()
+
+
+def test_an_unclear_sign_in_at_the_stop_goes_to_a_person(world, monkeypatch):
+    log, clock, _ = world
+    monkeypatch.setenv("ANTHROPIC_API_KEY", SECRET)
+    stop(log)
+    monkeypatch.delenv("ANTHROPIC_API_KEY")
+    clock.now += 2 * HOUR
+    assert run(log) == [] and row(log, clock)["state"] == "needs you"
+    assert "ANTHROPIC_API_KEY" in row(log, clock)["why"] and SECRET not in log.path.read_text()
 
 
 def test_clock_behind_the_stop_waits(world):
@@ -330,23 +530,23 @@ def test_a_start_that_fails_before_the_provider_parks_and_is_not_repeated(world,
     assert run(log) == [] and len(claims(log)) == 2
 
 
-def test_the_start_limit_stays_until_a_person_clears_it(world):
+def test_the_start_limit_stays_until_a_person_clears_it(world, monkeypatch):
     log, clock, _ = world
     stop(log)
     for _ in range(2):
         clock.now += 1200
         read_allowance(clock, 1, HOUR)
         assert run(log, says(HOUR))
-        log.append("resume.allowed", {"release_id": "item-a", "by": "program"})
+        allow(log, monkeypatch)
     clock.now += 1200
     read_allowance(clock, 1, HOUR)
     assert run(log) == []
     assert row(log, clock)["why"] == "start limit reached"
     clock.now += 6 * HOUR                                        # the period has passed
     assert run(log) == []
-    log.append("resume.allowed", {"release_id": "item-a", "by": "program"})
+    allow(log, monkeypatch)
     assert run(log) == []
-    log.append("resume.allowed", {"release_id": "item-a", "by": "person"})
+    allow(log, monkeypatch, person=True)
     assert "-> candidate" in run(log)[-1]
 
 
@@ -355,8 +555,7 @@ def test_attempts_that_never_reached_the_provider_are_not_counted(world):
     stop(log)
     clock.now += 2 * HOUR
     run(log, says(HOUR))
-    assert [len(w["starts"]) for w in resume.waits(log.read())] == [1]
-    assert not [e for e in log.read() if e["type"] == "resume.recorded" and e["data"]["outcome"] != "launched"]
+    assert [len(w["starts"]) for w in resume.waits(log)] == [1]
 
 
 def test_tick_continues_what_is_due_and_passes_the_permission_on(world):
@@ -393,4 +592,6 @@ def test_the_command_lists_what_waits(world, capsys):
     assert cli.main(["resume", "allow", "no-such"]) == 3
     assert cli.main(["resume", "allow"]) == 2
     assert cli.main(["resume", "cancel", "item-a"]) == 0
-    assert cli.main(["resume", "cancel", "item-b"]) == 3
+    assert cli.main(["resume", "cancel", "no-such"]) == 3
+    assert cli.main(["resume", "cancel"]) == 2
+    assert cli.main(["resume", "cancel", "--all"]) == 0

@@ -59,26 +59,32 @@ by itself after the reset, on the next `lanectl tick` (or `lanectl resume run`):
 ```sh
 lanectl tick --resume-after-limit      # what this run claims may continue once (also on `run`)
 lanectl resume allow <release>...      # or give one release one automatic start
-lanectl resume                         # what waits, since when, until when, why
-lanectl resume cancel <release>...
+lanectl resume                         # what waits, since when, until when, why; what is allowed
+lanectl resume cancel <release>...     # or --all: withdraw permission, in every state
 ```
 
-- "Continue" is a new attempt of the same release revision, model and lane revision from the
-  same base commit, linked to the stopped one. Files the stopped attempt wrote are not carried
-  over (they stay on its `lane/` branch).
-- One permission is one start. A second limit needs a new one. A release gets at most 2
-  automatic starts in 5 hours and 6 in 7 days; after that only `resume allow` typed on a
-  terminal clears it.
-- Only the provider's own error message counts as a limit (Claude Code's error result,
-  OpenCode's `error` event). A sign-in fault, a spending limit, a bare 429 or anything unclear
-  is an ordinary failure, and the run says so when the message looked related. Codex through
-  `agentops dispatch run` passes no error message, so its limits are ordinary failures.
-- A reset time without a zone is read as UTC and marked. With no readable reset time the
-  entry waits for an `allowance` reading taken after the stop, and goes to you after 8 days.
-- It does not start when an API key variable that would bill per use is set, or when the
-  account label or sign-in directory differs from the stopped attempt's. It cannot see what a
-  provider's own settings bill (extra usage, "use balance").
-- Recording these events means an older lanectl can no longer read that event log.
+"Continue" is a new attempt from the same base commit, linked to the stopped one; files the
+stopped attempt wrote stay on its `lane/` branch. One permission is one start, and a release
+gets at most 2 automatic starts in 5 hours and 6 in 7 days (only `resume allow` typed on a
+terminal clears that). When in doubt it does not start, and `lanectl resume` says why:
+
+- **What counts as a limit:** Claude Code's error result, or OpenCode's `error` event
+  (`provider.go-limit`, else its wording). Codex is not covered. Anything else is an ordinary
+  failure.
+- **Same work:** the release, its acceptance files, the lane and the repository settings must be
+  as they were, also under the same revision number.
+- **Not already done:** if the main branch (local or remote) changed a file in the release's
+  scope, or names the release, since its base, check and rebase the release. In a busy
+  repository this is the usual reason not to start.
+- **Same sign-in:** a Claude subscription account or OpenCode Go key, identified by a digest.
+  An API key, token variable, key helper, other base URL or own provider settings, in the
+  environment or the CLI's settings files, stops the start and is named (never its value).
+  lanectl cannot see what the provider bills on its own side (extra usage, "use balance").
+- Without a reset time in the message, OpenCode Go's window length plus 10 minutes is tried
+  once; otherwise it waits for an `allowance` reading and goes to you after 8 days.
+
+Permissions and cancellations are in `resume.jsonl` beside the event log. The log gets no new
+event types, so lanectl 0.4.0 still reads it (and ignores all of this).
 
 State: `$LANECTL_STATE` (default `~/.local/state/lanectl/events.jsonl`).
 Governance and backlog: `$LANECTL_HOME` (a checkout of this repo's main).

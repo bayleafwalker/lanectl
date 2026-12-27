@@ -90,9 +90,50 @@ def test_claude_error_text_is_taken_only_from_an_error_result():
     assert parse_result(json.dumps(answer)).provider_error is None
 
 
+# As OpenCode 2.5.1 words it (its bundled error mapping for a used-up Go window).
+GO_MESSAGE = ("OpenCode Go 5-hour usage limit reached. Switch to a free model, or turn on Extra Usage "
+              "on the Go page in OpenCode Console to keep going.")
+# As Claude Code worded it: docs/evidence/2026-11-13-product-contact/hla-api-specification-planner-hold.json
+CLAUDE_MESSAGE = "You've hit your 5-hour limit \u00b7 resets 6:40pm (Europe/Helsinki)"
+
+
+def test_the_messages_the_clis_really_print():
+    assert limits.is_limit(CLAUDE_MESSAGE) and limits.is_limit(GO_MESSAGE)
+    assert limits.reset_time(CLAUDE_MESSAGE, NOW)[0] == at(2026, 12, 30, 16, 40)
+
+
+def test_opencode_go_is_recognised_from_its_structured_error():
+    event = {"type": "error", "error": {"type": "provider.go-limit", "message": GO_MESSAGE,
+                                        "status": 429, "retryAfterMs": 7_200_000}}
+    result = _record_opencode(json.dumps(event))
+    assert (result.outcome, result.error_type, result.retry_after_ms) == ("failed", "provider.go-limit", 7_200_000)
+    assert limits.is_limit(result.provider_error, result.error_type)
+    assert limits.reset_of(GO_MESSAGE, "provider.go-limit", 7_200_000, NOW) == (NOW + 7200, False, False)
+
+
+@pytest.mark.parametrize("retry_after", [None, 0, -5, 10 ** 12, True])
+def test_without_a_believable_wait_the_window_named_is_the_guess(retry_after):
+    assert limits.reset_of(GO_MESSAGE, "provider.go-limit", retry_after, NOW) == (NOW + 5 * 3600 + 600, False, True)
+
+
+def test_another_structured_type_is_not_a_limit_whatever_the_text_says():
+    assert not limits.is_limit(GO_MESSAGE, "provider.budget-limit")
+    assert not limits.is_limit("Usage limit reached", "provider.model-budget-limit")
+
+
+def _record_opencode(output):
+    import tempfile
+    from pathlib import Path
+
+    from lanectl.adapters_opencode import _record_result
+
+    with tempfile.TemporaryDirectory() as folder:
+        return _record_result(output, 1, "start", "opencode-go/x", Path(folder) / "status.json")
+
+
 def test_opencode_error_text_is_the_error_event_not_the_model_text():
     lines = [{"type": "text", "part": {"type": "text", "text": "5-hour usage limit reached"}},
              {"type": "error", "error": {"name": "APIError", "data": {"message": "boom"}}}]
-    assert stream_error("\n".join(map(json.dumps, lines))) == "boom"
-    assert stream_error(json.dumps(lines[0])) is None
-    assert stream_error('{"type": "error", "error": "plain"}\nnot json') == "plain"
+    assert stream_error("\n".join(map(json.dumps, lines)))["provider_error"] == "boom"
+    assert stream_error(json.dumps(lines[0])) == {}
+    assert stream_error('{"type": "error", "error": "plain"}\nnot json')["provider_error"] == "plain"

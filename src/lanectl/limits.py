@@ -13,11 +13,13 @@ from zoneinfo import ZoneInfo
 #: A reset further off than the longest subscription window (a month) is not believed.
 FAR_S = 32 * 86400
 #: Model prefixes that draw on a subscription. Everything else is paid per use or local.
-SUBSCRIPTIONS = (("claude-", "anthropic"), ("gpt-", "codex"), ("opencode-go/", "opencode"))
+#: Codex is not covered: its error message does not reach lanectl.
+SUBSCRIPTIONS = (("claude-", "anthropic"), ("opencode-go/", "opencode"))
 
 # Anchored at the start of the message, so that text quoting a limit does not match.
 _LIMIT = re.compile(
     r"(?:claude(?: ai)? usage limit reached"
+    r"|opencode go (?:(?:5-hour|weekly|monthly) )?usage limit reached"
     r"|you['’]ve (?:hit|reached) your (?:(?:session|weekly|monthly|usage|5-hour|opus|sonnet|fable) )?"
     r"(?:usage )?limit\b"
     r"|(?:(?:5-hour|session|weekly|monthly) )?(?:usage )?limit (?:has been )?reached)",
@@ -45,16 +47,38 @@ def provider_of(model: object) -> str | None:
                  if isinstance(model, str) and model.startswith(prefix)), None)
 
 
-def is_limit(message: object) -> bool:
+#: OpenCode's structured error type for a used-up Go subscription window.
+GO_LIMIT = "provider.go-limit"
+_WINDOWS = {"5-hour": 5 * 3600, "weekly": 7 * 86400, "monthly": 31 * 86400}
+_WINDOW = re.compile(r"\b(5-hour|weekly|monthly)\b", re.IGNORECASE)
+_MARGIN_S = 600
+
+
+def is_limit(message: object, error_type: str | None = None) -> bool:
+    """A structured error type decides when there is one; the text is the second sign."""
+    if error_type:
+        return error_type == GO_LIMIT
     if not isinstance(message, str):
         return False
     text = message.strip()
     return bool(_LIMIT.match(text)) and not _SPEND.search(text)
 
 
-def looks_related(message: object) -> bool:
+def looks_related(message: object, error_type: str | None = None) -> bool:
     """Mentions a limit without being one we recognise; said so to the person."""
-    return isinstance(message, str) and bool(_HINT.search(message)) and not is_limit(message)
+    return isinstance(message, str) and bool(_HINT.search(message)) and not is_limit(message, error_type)
+
+
+def reset_of(message: str, error_type: str | None, retry_after_ms: object, now: float):
+    """``(reset, zone_assumed, guessed)``. A guess is the length of the window named."""
+    if isinstance(retry_after_ms, (int, float)) and not isinstance(retry_after_ms, bool) \
+            and 0 < retry_after_ms <= FAR_S * 1000:
+        return now + retry_after_ms / 1000, False, False
+    reset, assumed = reset_time(message, now)
+    if reset is None and error_type == GO_LIMIT or reset is None and message.startswith("OpenCode Go"):
+        if window := _WINDOW.search(message):
+            return now + _WINDOWS[window.group(1).lower()] + _MARGIN_S, False, True
+    return reset, assumed, False
 
 
 def _zone(rest: str):

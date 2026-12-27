@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 
 from . import allowance_cli, doctor, render, resume, runner
 from .config import home, load_lane, load_releases, load_repos
-from .events import project_items
+from .events import EventLog, project_items
 from .ready import readiness
 from .render import clip, sym
 from .vocab import SYMBOLS, classify
@@ -64,7 +64,8 @@ def build(log, now: datetime | None = None) -> dict:
     now = now or datetime.now(timezone.utc)
     events = log.read()
     rows = release_rows(events)
-    waiting = [r for r in resume.entries(events, now.timestamp()) if r["state"] in (resume.WAITING, resume.DUE)]
+    rows_waiting = resume.entries(log, events, now.timestamp()) if isinstance(log, EventLog) else []
+    waiting = [r for r in rows_waiting if r["state"] in (resume.WAITING, resume.DUE)]
     ids = {r["release"] for r in waiting}      # these carry on by themselves: not the person's turn
     needs = [{**r, "state": state} for state in _NEEDS for r in rows
              if r["state"].lower() == state and r["id"] not in ids]

@@ -87,9 +87,10 @@ def parse_stream(text: str) -> tuple[str, dict]:
     return final_text, usage
 
 
-def stream_error(text: str) -> str | None:
-    """Message of the last ``error`` event: what the provider or CLI said, not the model."""
-    found = None
+def stream_error(text: str) -> dict:
+    """The last ``error`` event as AdapterResult fields: what the provider or CLI said,
+    not the model."""
+    found: dict = {}
     for raw in (text or "").splitlines():
         try:
             event = json.loads(raw)
@@ -98,11 +99,16 @@ def stream_error(text: str) -> str | None:
         if not isinstance(event, dict) or event.get("type") != "error":
             continue
         error = event.get("error")
-        if isinstance(error, dict):
-            data = error.get("data")
-            error = (data.get("message") if isinstance(data, dict) else None) or error.get("message")
-        if isinstance(error, str) and error.strip():
-            found = error.strip()[:2000]
+        if isinstance(error, str):
+            error = {"message": error}
+        if not isinstance(error, dict):
+            continue
+        data = error.get("data") if isinstance(error.get("data"), dict) else {}
+        merged = {**data, **{k: v for k, v in error.items() if k != "data"}}
+        message, kind, wait = (merged.get(k) for k in ("message", "type", "retryAfterMs"))
+        found = {"provider_error": message.strip()[:2000] if isinstance(message, str) else None,
+                 "error_type": kind[:100] if isinstance(kind, str) else None,
+                 "retry_after_ms": wait if isinstance(wait, (int, float)) else None}
     return found
 
 
@@ -263,4 +269,4 @@ def _record_result(output, exit_code, started, model, status_file, *, interrupte
         "escalation_reason": reason,
     })
     return AdapterResult(outcome, exit_code, tail, reason, usage,
-                         error if outcome == "failed" and not interrupted else None)
+                         **(error if outcome == "failed" and not interrupted else {}))
