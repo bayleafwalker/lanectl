@@ -10,6 +10,7 @@ lanectl = "lanectl.cli:main"
 lanectl-model-gateway = "lanectl.resident_gateway:main"
 lanectl-settlement-summary = "lanectl.settlement_summary:main"
 lanectl-settlement-batch = "lanectl.settlement_batch:main"
+statusline-headroom-tee = "lanectl.allowance:tee_main"
 
 [dependency-groups]
 dev = ["pytest>=8", "hypothesis>=6"]
