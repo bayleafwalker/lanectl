@@ -22,8 +22,11 @@ SCHEMA = "lanectl.allowance/v1"
 FRESH_S = 3600
 #: Tolerated clock difference before a reading counts as coming from the future.
 SKEW_S = 60
+#: Latest time accepted, in seconds (year 5138). Displayable, and catches milliseconds.
+TIME_MAX = 1e11
 MAIN = "main"          # the account's own limit, as opposed to a separately metered one
 TIME, SPEND = "time", "spend"
+STATUSLINE = "claude-code-statusline"
 FRESH, OLD, RESET_PASSED, UNKNOWN = "fresh", "old", "reset passed", "unknown"
 #: Why a read failed. A fixed vocabulary, so provider text can never reach the store.
 REASONS = ("not_installed", "unreachable", "timed_out", "signed_out", "usage_unavailable",
@@ -37,6 +40,7 @@ _SECRET = re.compile(r"(?:^|[^A-Za-z0-9])(?:sk|pk|rk|sess|gh[pousr]|github_pat|g
 _SEEN_MAX = 64
 _LOCK_WAIT_S = 0.2
 _HELPER_LIMIT_S = 1
+_KEEP_MAX = 1 << 20
 
 
 class Malformed(ValueError):
@@ -64,8 +68,7 @@ def _fields(raw: object, names: dict) -> dict:
     """Pick the documented numeric fields that are present; ``names`` maps theirs to ours."""
     if not isinstance(raw, dict):
         raise Malformed("window is not an object")
-    # The time bound also catches milliseconds sent in place of seconds.
-    return {ours: _num(raw, theirs, 1e6 if ours == "used_percent" else 1e11)
+    return {ours: _num(raw, theirs, 1e6 if ours == "used_percent" else TIME_MAX)
             for theirs, ours in names.items() if theirs in raw}
 
 
@@ -90,7 +93,7 @@ def from_statusline(payload: object, at: float, account: str = "default") -> dic
         found = {"used_percent": None, "resets_at": None} if raw is None else _fields(raw, names)
         windows.append({"limit": MAIN, "window": window, "kind": TIME if length else SPEND,
                         **({"length_s": length} if length else {}), **found})
-    return {"provider": "anthropic", "account": account, "source": "claude-code-statusline",
+    return {"provider": "anthropic", "account": account, "source": STATUSLINE,
             "at": at, "windows": windows, "gone": []}
 
 
@@ -159,9 +162,28 @@ def check_record(rec: object) -> dict:
         value = rec[key]
         if value is None and key != "updated_at":
             continue
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= 1e13:
+        top = TIME_MAX if key.endswith("_at") else 1e13
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= top:
             raise Refused(f"{key} is not a number")
     return rec
+
+
+def _stale_redraw(old: dict, new: dict, at: float) -> bool:
+    """Whether a status line window is an earlier answer than the stored one.
+
+    The status line does not say when its numbers were received, so an idle session can send old
+    ones. Use only rises within a window: a lower percentage before the known reset is old.
+    A spending limit is exempt, because raising the limit lowers its percentage.
+    """
+    if old["kind"] != TIME or old["resets_at"] is None or new.get("length_s") != old["length_s"]:
+        return False
+    reset = new.get("resets_at")
+    if reset is not None and abs(reset - old["resets_at"]) > SKEW_S:
+        return reset <= at and reset < old["resets_at"]      # a window that is already over
+    if reset is None and old["resets_at"] <= at:
+        return False
+    used = new.get("used_percent")
+    return used is not None and old["used_percent"] is not None and used < old["used_percent"]
 
 
 def merge(records: list[dict], reading: dict, now: float) -> list[dict]:
@@ -179,6 +201,9 @@ def merge(records: list[dict], reading: dict, now: float) -> list[dict]:
         key = (new["limit"], new["window"])
         old = kept.get(key)
         if newer(old):
+            continue
+        if old and reading["source"] == STATUSLINE and old["updated_at"] <= now + SKEW_S \
+                and _stale_redraw(old, new, at):
             continue
         rec = dict(old) if old else {**dict.fromkeys(KEYS), "limit": key[0], "window": key[1]}
         reset_before = rec["resets_at"]
@@ -241,24 +266,26 @@ def account_label() -> str:
 
 
 def _load(path: str) -> dict:
-    """The stored document; damaged parts count as never read."""
+    """The stored document; damaged parts count as never read, so the next reading replaces them."""
     doc = {"schema": SCHEMA, "records": [], "last_error": None, "seen": {}}
     try:
         with open(path, encoding="utf-8") as fh:
             raw = json.load(fh)
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return doc
     if not isinstance(raw, dict) or raw.get("schema") != SCHEMA:
         return doc
-    for rec in raw["records"] if isinstance(raw.get("records"), list) else []:
+    intact = isinstance(raw.get("records"), list)
+    for rec in raw["records"] if intact else []:
         try:
             doc["records"].append(check_record(rec))
         except Refused:
-            continue
+            intact = False
     err = raw.get("last_error")
-    if isinstance(err, dict) and err.get("reason") in REASONS and isinstance(err.get("at"), (int, float)):
+    if isinstance(err, dict) and err.get("reason") in REASONS and isinstance(err.get("at"), (int, float)) \
+            and 0 <= err["at"] <= TIME_MAX:
         doc["last_error"] = {"reason": err["reason"], "at": err["at"]}
-    if isinstance(raw.get("seen"), dict):
+    if intact and isinstance(raw.get("seen"), dict):   # else a repeated reading could not heal it
         doc["seen"] = raw["seen"]
     return doc
 
@@ -302,7 +329,8 @@ def save(reading: dict, session: str | None = None, mark: str | None = None) -> 
             for name in list(doc["seen"])[:-_SEEN_MAX]:
                 del doc["seen"][name]
         doc["records"] = merge(doc["records"], reading, time.time())
-        if doc["last_error"] and doc["last_error"]["at"] <= reading["at"]:
+        failed = doc["last_error"]
+        if failed and not reading["at"] < failed["at"] <= time.time() + SKEW_S:
             doc["last_error"] = None
     _update(reading["provider"], reading["account"], change)
 
@@ -361,22 +389,25 @@ def record_statusline(raw: bytes, at: float) -> None:
 
 def tee_main() -> int:
     """``statusline-headroom-tee``: copy stdin to stdout and store the reading in it."""
-    at = time.time()
     try:
-        chunks = []
+        kept, copying = bytearray(), True
         while chunk := os.read(0, 1 << 16):
-            chunks.append(chunk)
-        raw = b"".join(chunks)
-        try:
-            view = memoryview(raw)
-            while view:
-                view = view[os.write(1, view):]
-        except OSError:                # nobody reads the copy; the reading still counts
-            pass
+            if kept is not None:
+                kept += chunk
+                if len(kept) > _KEEP_MAX:      # no status line is this big: only copy it
+                    kept = None
+            view = memoryview(chunk)
+            try:
+                while copying and view:
+                    view = view[os.write(1, view):]
+            except OSError:            # nobody reads the copy; the reading still counts
+                copying = False
+        if kept is None:
+            return 0
         import signal
         signal.signal(signal.SIGALRM, lambda *_: os._exit(0))
         signal.setitimer(signal.ITIMER_REAL, _HELPER_LIMIT_S)
-        record_statusline(raw, at)
+        record_statusline(bytes(kept), time.time())
     except Exception:                  # a status line must never break on bookkeeping
         pass
     return 0

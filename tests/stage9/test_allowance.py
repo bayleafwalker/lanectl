@@ -80,8 +80,9 @@ def test_absent_null_and_numbers_are_told_apart(sent, used, state):
     assert al.state(rec, NOW) == state
     assert rec["complete"] is (used is not None)
     # On top of an earlier reading, "not said" keeps the number and "null" clears it.
-    before = claude(NOW - 5, five_hour={"used_percentage": 7, "resets_at": NOW + HOUR})
-    after = one(before, claude(five_hour={**sent, "resets_at": NOW + HOUR}))
+    # (Codex, because a status line may not lower a percentage within a window.)
+    before = codex(NOW - 5, primary={"usedPercent": 7, "resetsAt": NOW + HOUR})
+    after = one(before, codex(primary={"resetsAt": NOW + HOUR, **({"usedPercent": used} if sent else {})}))
     assert after["used_percent"] == (used if sent else 7)
 
 
@@ -346,6 +347,93 @@ def test_damaged_store_counts_as_never_read(state):
     assert stored_percent() == [5]
 
 
+def damaged_store(state, **change):
+    """A store holding one good record and error, with one value replaced by raw JSON text."""
+    good = claude(time.time() - 5, five_hour={"used_percentage": 5, "resets_at": int(time.time()) + HOUR})
+    rec, err = al.merge([], good, time.time())[0], {"reason": "timed_out", "at": 5}
+    for key, raw in change.items():
+        (err if key == "at" else rec)[key] = "@@"
+    text = json.dumps({"schema": al.SCHEMA, "records": [rec], "last_error": err, "seen": {}})
+    state.mkdir(parents=True, exist_ok=True)
+    (state / "anthropic@default.json").write_text(text.replace('"@@"', raw))
+
+
+@pytest.mark.parametrize("raw", ["NaN", "Infinity", "1e300", "1e12", "-1", "[" * 100_000])
+@pytest.mark.parametrize("key", ["at", "resets_at", "read_at", "updated_at"])
+def test_damaged_times_neither_break_the_displays_nor_stay(estate, state, capsys, key, raw):
+    damaged_store(state, **{key: raw})
+    for command in ("allowance", "status"):
+        code, out = show(capsys, command)
+        assert code == 0 and "anthropic" in out
+    assert tee(json.dumps(statusline(7)).encode()).returncode == 0
+    (doc,) = al.load_all()
+    assert doc["last_error"] is None and [r["used_percent"] for r in doc["records"]] == [7]
+
+
+def test_a_repeated_reading_heals_a_damaged_record(state):
+    raw = json.dumps(statusline(7)).encode()
+    tee(raw)
+    path = state / "anthropic@default.json"
+    doc = json.loads(path.read_text())
+    doc["records"][0]["resets_at"] = 1e12
+    path.write_text(json.dumps(doc))
+    tee(raw)
+    assert stored_percent() == [7]
+
+
+def test_an_error_from_the_future_does_not_stay(state):
+    al.save_error("anthropic", "default", "refused", time.time() + WEEK)
+    tee(json.dumps(statusline(7)).encode())
+    assert al.load_all()[0]["last_error"] is None
+
+
+def test_an_unseen_idle_session_cannot_lower_or_refresh_the_window():
+    tee(json.dumps(statusline(60, session_id="busy")).encode())
+    (before,) = al.load_all()[0]["records"]
+    tee(json.dumps(statusline(20, session_id="never seen")).encode())
+    assert al.load_all()[0]["records"] == [before]
+
+
+@pytest.mark.parametrize("sent", [
+    {"used_percentage": 20, "resets_at": NOW + HOUR}, {"used_percentage": 20, "resets_at": NOW + HOUR + 1},
+    {"used_percentage": 20}, {"used_percentage": 20, "resets_at": None},
+    {"used_percentage": 80, "resets_at": NOW - HOUR}])
+def test_a_stale_status_line_window_is_ignored(sent):
+    busy = claude(five_hour={"used_percentage": 60, "resets_at": NOW + HOUR})
+    assert one(busy, claude(NOW + 9, five_hour=sent)) == one(busy)
+
+
+def test_what_may_still_lower_a_reading():
+    busy = claude(five_hour={"used_percentage": 60, "resets_at": NOW + HOUR})
+    fresh = one(busy, claude(NOW + 9, five_hour={"used_percentage": 2, "resets_at": NOW + 6 * HOUR}))
+    assert (fresh["used_percent"], fresh["read_at"]) == (2, NOW + 9)
+    direct = one(codex(primary=FULL_CODEX), codex(NOW + 9, primary={**FULL_CODEX, "usedPercent": 3}))
+    assert (direct["used_percent"], direct["read_at"]) == (3, NOW + 9)
+    spend = [claude(NOW + n, spend_limit={"used_percentage": p, "resets_at": NOW + HOUR}) for n, p in ((0, 100), (9, 50))]
+    assert one(*spend)["used_percent"] == 50       # a person raised the limit
+    future = claude(NOW + 10 * HOUR, five_hour={"used_percentage": 99, "resets_at": NOW + HOUR})
+    assert one(future, busy)["used_percent"] == 60
+
+
+def test_helper_passes_input_on_before_it_ends():
+    import select
+    with subprocess.Popen(HELPER, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+        try:
+            proc.stdin.write(b"first")
+            proc.stdin.flush()
+            assert select.select([proc.stdout], [], [], 10)[0], "nothing arrived while stdin was open"
+            assert os.read(proc.stdout.fileno(), 99) == b"first"
+            assert proc.communicate(b" rest", timeout=20)[0] == b" rest"
+        finally:
+            proc.kill()
+
+
+def test_helper_copies_but_does_not_store_oversized_input():
+    raw = json.dumps(statusline(5, padding="x" * (3 << 19))).encode()
+    done = tee(raw)
+    assert (done.returncode, done.stdout, done.stderr) == (0, raw, b"") and al.load_all() == []
+
+
 # --- Codex read against an invented app server
 
 FAKE = """
@@ -400,6 +488,25 @@ def test_codex_failure_says_why_and_keeps_the_last_reading(state, mode, reason):
 
 def test_codex_not_installed():
     assert ac.read_codex("default", ("/nonexistent/codex",)) == "not_installed"
+
+
+def test_codex_helpers_end_with_the_call(tmp_path):
+    """Also a helper in the same group that ignores SIGTERM and outlives its parent."""
+    note = tmp_path / "pid"
+    helper = "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print(1, flush=True); time.sleep(60)"
+    parent = textwrap.dedent(f"""
+        import subprocess, sys
+        child = subprocess.Popen([sys.executable, "-c", {helper!r}], stdout=subprocess.PIPE)
+        child.stdout.readline()
+        open({str(note)!r}, "w").write(str(child.pid))
+        """) + FAKE
+    assert ac.read_codex("default", (sys.executable, "-c", parent, json.dumps(GOOD)), 15.0) is None
+    stat = Path(f"/proc/{note.read_text()}/stat")
+    deadline = time.monotonic() + 5
+    while (alive := stat.exists() and stat.read_text().rsplit(")", 1)[1].split()[0] != "Z") \
+            and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert not alive
 
 
 # --- display, and nothing else changes

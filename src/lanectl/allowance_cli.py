@@ -102,7 +102,10 @@ def ask_codex(command=("codex", "app-server"), timeout_s: float = TIMEOUT_S) -> 
 
 
 def _stop(proc) -> None:
-    """End the child and its process group, which is ours alone."""
+    """End the child and its process group, which is ours alone.
+
+    A helper that moved itself to another session is not reached.
+    """
     for sig in (signal.SIGTERM, signal.SIGKILL):
         try:
             os.killpg(proc.pid, sig)
