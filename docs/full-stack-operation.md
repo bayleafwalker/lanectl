@@ -63,7 +63,7 @@ feedback under an older client fails closed on its existing owner binding.
 `lanectl integrate` and the existing `tick` execute only task classes listed in
 protected `governance/integrator.toml` `autonomous_classes`. The default remains
 empty. The executor requires current evaluator acceptance, bounds fixes by
-allowed class and aggregate lines, resumes existing trains, and rechecks
+allowed fix class (not by line count), resumes existing trains, and rechecks
 authority before effects. Served integration additionally requires the reviewed
 `integrator_host` to match the designated machine; a host-local lock alone
 does not establish distributed integration authority.

@@ -46,6 +46,7 @@ is a lane-built replacement that runs in shadow mode against its scaffold.
    with class `spec-gap | model-error | gate-gap`, so the learning signal
    survives integration. Attribution (operator, 2026-11-08): only `model-error`
    counts against the model; `spec-gap` is the planner's, `gate-gap` the gates'.
+   A fix has no line-count limit (operator, 2026-12-27).
 
 ## Contracts v1 (`src/lanectl/contracts.py`)
 
@@ -102,7 +103,7 @@ the code, governance code included, under review.
 | 1 Siblings | adapter contract | native OpenCode adapter with usage, Claude adapter, schemas, usage hook, metrics | — | every attempt logged with usage; ~20 items |
 | 2 Capacity | projection semantics as property tests | probes, window detector, ledger, allocation projection, admission | static caps (shadow first) | shadow admission agrees for a week |
 | 3 Acceptance | decision rules v1 | evaluator, gate jobs, dev-namespace train deploys | manual review per task class | agreement ≥ precision bar per class |
-| 4 Integrator | authority config, fix budget | integrate skill, triage emitters | operator landing (shadow) | landing plans match |
+| 4 Integrator | authority config, fix classes | integrate skill, triage emitters | operator landing (shadow) | landing plans match |
 | 5 Steering | routing limits, burn-down rules | learning projection, burn-down, views | hand-set weights | a window burned within WIP caps |
 | 6 Fan-out | per-repo DoR + protected paths | per-repo wiring | — | homelab-analytics → sovite → vuoro-cloud (first-party routes only) |
 

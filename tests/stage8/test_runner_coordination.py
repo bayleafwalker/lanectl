@@ -149,7 +149,7 @@ def test_owner_success_only_after_land_and_no_tracker_double_settlement(estate,m
     _,release,log=estate
     release('owner-proof',TEST);_set_work('owner-proof','target#12',True)
     owner=configure(monkeypatch)
-    monkeypatch.setattr(integrator,'_authority',lambda:{'autonomous_classes':['glue'],'fix_budget_lines':30,'allowed_fix_classes':['spec-gap','gate-gap']})
+    monkeypatch.setattr(integrator,'_authority',lambda:{'autonomous_classes':['glue'],'allowed_fix_classes':['spec-gap','gate-gap']})
     monkeypatch.setattr(integrator,'_accepted',lambda *a:True)
     runner.execute(runner.admit('implement',log),log,adapter_fn=good)
     assert project_items(log.read())['owner-proof'].state=='landed'

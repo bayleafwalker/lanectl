@@ -4,10 +4,10 @@ import json
 from lanectl import cli
 from lanectl.contracts import make_event
 from lanectl.events import EventLog
-from lanectl.landing import fix_budget, plan_landing, plan_match
+from lanectl.landing import fix_class_warnings, plan_landing, plan_match
 from lanectl.report import build_report, format_report
 
-AUTH = {"revision": 1, "autonomous_classes": [], "fix_budget_lines": 30,
+AUTH = {"revision": 1, "autonomous_classes": [],
         "allowed_fix_classes": ["spec-gap", "gate-gap"]}
 
 
@@ -55,13 +55,12 @@ def test_model_error_breaks_a_match_and_operator_plans_are_ignored():
     assert plan_match(operator) == {"trains": 0, "matched": 0, "agreement": None}
 
 
-def test_fix_budget_boundary_and_allowed_class():
+def test_no_listed_class_refuses_every_fix():
     ev = [make_event("integrator.fix", {"attempt_id": "aa-a1", "commit": "1" * 40,
-                                        "fix_class": "spec-gap"}),
-          make_event("integrator.fix", {"attempt_id": "bb-a1", "commit": "2" * 40,
                                         "fix_class": "spec-gap"})]
-    assert fix_budget(ev, AUTH, {"1" * 40: 30, "2" * 40: 31}) == [
-        f"bb-a1: fix {'2' * 40} touches 31 lines, over the 30-line budget"]
+    assert fix_class_warnings(ev, AUTH) == []
+    assert fix_class_warnings(ev, dict(AUTH, allowed_fix_classes=[])) == [
+        f"aa-a1: fix {'1' * 40} class 'spec-gap' is not allowed (allowed: none)"]
 
 
 def test_report_and_cli_record_the_shadow_plan(tmp_path, monkeypatch, capsys):

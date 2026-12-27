@@ -20,7 +20,7 @@ lanectl report                      # precision, MPREC, fix classes, landing_sha
 ```
 
 Read `governance/integrator.toml` once per session: `autonomous_classes` (empty
-= every plan is advisory), `fix_budget_lines`, `allowed_fix_classes`.
+= every plan is advisory) and `allowed_fix_classes`.
 
 ## 2. Review a candidate or parked attempt
 
@@ -52,37 +52,25 @@ lanectl plan-landing <train_id> --record # shadow plan first; always --record
 and runs the repo check. `plan-landing` prints one action per attempt
 (`land`/`hold`/`reject`); never land against a plan you have not read.
 
-## 4. Integrator fixes (bounded)
+## 4. Integrator fixes (limited)
 
 Fix only on the train worktree, one commit per attempt and per cause, never
 folded into the worker's commit:
 
 ```sh
-cd <worktree>
-# fix(<attempt_id>): [spec-gap] <what>
-# fix(<attempt_id>): [model-error] <what>
-# fix(<attempt_id>): [gate-gap] <what>
+cd <worktree>   # <fix_class>: spec-gap, model-error or gate-gap
 git commit -m "fix(<attempt_id>): [<fix_class>] <what> and why>"
 lanectl recheck <train_id>               # records the passing check for the exact updated tip
 ```
 
-Read the effective `governance/integrator.toml` before any repair. Revision2
-permits `spec-gap`, `gate-gap` and `model-error`, retains the30-line added +
-deleted repair cap, and keeps `autonomous_classes` empty. This is a standing
-class permission; it does not approve an individual source correction.
-
-The headless check measures labelled text repair commits in one train log.
-Interactive `land` does not enforce class or size. The coordinator must verify
-every repair commit's attempt/class, its full text diff and cumulative added +
-deleted lines, carrying totals across rebuilt trains and retries. Count worker
-tests/docs too; reject binary or unlabelled repairs instead of treating them as
-zero. Preserve the original failure, model-error attribution, frozen acceptance,
-worker diff cap and actual attempt count. A rebuild or revision renews no budget.
-
-If the class is unlisted or the cumulative repair exceeds30, do not adopt it.
-Record the true cause and return to design; do not requeue an exhausted outcome
-for an extra attempt. Any permitted correction still requires independent
-requalification and the normal exact-tip train, delivery and canonical gates.
+`governance/integrator.toml` (revision 2) lists those three classes with no
+line-count limit; that approves no particular change. A repair fixes the recorded
+cause only. It stays inside the release's scope, never touches protected paths
+or acceptance tests, never deletes tests or adds skip markers, and is never binary
+or unlabelled. Keep the `model-error` attribution and the actual attempt count.
+Only the class is checked by code, and only headless, so read the full diff of
+every repair commit yourself. If a repair would break a rule, `lanectl reject`
+instead (no extra attempt for an exhausted outcome). Then run every delivery gate.
 
 ## 5. Land or reject the train
 

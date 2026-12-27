@@ -36,10 +36,10 @@ def landed(aid, tid, fixes=()):
     return make_event("item.landed", {"attempt_id": aid, "train_id": tid, "fix_commits": list(fixes)},
                       item_id=aid.rsplit("-a", 1)[0])
 
-from lanectl.landing import fix_budget, load_authority, plan_landing, plan_match
+from lanectl.landing import fix_class_warnings, load_authority, plan_landing, plan_match
 from lanectl.report import build_report
 
-AUTH = {"revision": 1, "autonomous_classes": [], "fix_budget_lines": 30,
+AUTH = {"revision": 1, "autonomous_classes": [],
         "allowed_fix_classes": ["spec-gap", "gate-gap"]}
 
 
@@ -72,12 +72,12 @@ def test_plan_match():
     assert build_report(ok, min_ruled=1)["landing_shadow"]["agreement"] == 1.0
 
 
-def test_fix_budget_warnings():
+def test_fix_class_warnings():
     ev = [make_event("integrator.fix", {"attempt_id": "aa-a1", "commit": "1" * 40, "fix_class": "spec-gap"}),
           make_event("integrator.fix", {"attempt_id": "bb-a1", "commit": "2" * 40, "fix_class": "model-error"}),
           make_event("integrator.fix", {"attempt_id": "cc-a1", "commit": "3" * 40, "fix_class": "gate-gap"})]
-    w = fix_budget(ev, AUTH, {"1" * 40: 10, "2" * 40: 5, "3" * 40: 31})
-    assert len(w) == 2 and any("bb-a1" in x for x in w) and any("cc-a1" in x for x in w)
+    w = fix_class_warnings(ev, AUTH)
+    assert len(w) == 1 and "bb-a1" in w[0]
 
 
 def test_repo_authority_loads():

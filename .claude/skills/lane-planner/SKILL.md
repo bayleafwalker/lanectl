@@ -27,7 +27,7 @@ For each candidate, read `git -C <repo> diff <seed_sha>..lane/<attempt>`.
   which must pass its health check) → `lanectl land <train_id>` (tears the deploy down).
   `lanectl deploy list` shows live dev deploys; `lanectl deploy reap` removes expired,
   landed and superseded ones (doctor warns when one is past its TTL).
-- Small fix needed: commit on the train worktree as
+- Fix needed (limits: lane-integrator skill, step 4): commit on the train worktree as
   `fix(<attempt_id>): [spec-gap|model-error|gate-gap] <what>`, re-run the
   train check with `lanectl recheck <train_id>`, rerun any declared dev deploy
   for the updated tip, then land. Never fold fixes into the worker's commit.

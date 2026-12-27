@@ -59,7 +59,7 @@ Governance and backlog: `$LANECTL_HOME` (a checkout of this repo's main).
 after execution: deterministic evaluation, train check, optional dev deploy,
 local landing, then canonical GitHub PR publication where configured. Required
 CI must pass for the exact PR head. Governance parks remain interactive; the
-executor applies no fixes beyond the configured class and line budget.
+executor applies no fixes outside the configured fix classes.
 
 Landing receipts now include the immutable `landed_sha` and `work_request`.
 `train.built.checked_sha` binds successful checks to a commit. Failed or changed
