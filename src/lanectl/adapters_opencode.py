@@ -87,6 +87,25 @@ def parse_stream(text: str) -> tuple[str, dict]:
     return final_text, usage
 
 
+def stream_error(text: str) -> str | None:
+    """Message of the last ``error`` event: what the provider or CLI said, not the model."""
+    found = None
+    for raw in (text or "").splitlines():
+        try:
+            event = json.loads(raw)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(event, dict) or event.get("type") != "error":
+            continue
+        error = event.get("error")
+        if isinstance(error, dict):
+            data = error.get("data")
+            error = (data.get("message") if isinstance(data, dict) else None) or error.get("message")
+        if isinstance(error, str) and error.strip():
+            found = error.strip()[:2000]
+    return found
+
+
 def _utcnow() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -222,6 +241,7 @@ def _record_result(output, exit_code, started, model, status_file, *, interrupte
 
     output = output or ""
     final_text, usage = parse_stream(output)
+    error = stream_error(output)
     if interrupted:
         outcome, reason = "failed", None
     else:
@@ -242,4 +262,5 @@ def _record_result(output, exit_code, started, model, status_file, *, interrupte
         "started": started, "ended": ended, "final_message_tail": tail,
         "escalation_reason": reason,
     })
-    return AdapterResult(outcome, exit_code, tail, reason, usage)
+    return AdapterResult(outcome, exit_code, tail, reason, usage,
+                         error if outcome == "failed" and not interrupted else None)

@@ -585,4 +585,5 @@ def test_only_the_displays_import_the_readings():
     source = Path(al.__file__).parent
     users = {p.name for p in source.rglob("*.py") if "allowance_cli" in p.read_text()
              or "import allowance" in p.read_text()}
-    assert users - {"allowance.py"} == {"allowance_cli.py", "status.py"}
+    # resume.py reads them only to time the restart of work a provider's limit already stopped.
+    assert users - {"allowance.py"} == {"allowance_cli.py", "status.py", "resume.py"}

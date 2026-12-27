@@ -32,6 +32,7 @@ from lanectl.contracts import (
     LANE_DECISION_KINDS,
     LANE_DECISION_PHASES,
     RECONCILE_OUTCOMES,
+    RESUME_OUTCOMES,
     check_id,
     make_event,
 )
@@ -350,6 +351,13 @@ def _data_for(etype: str) -> st.SearchStrategy[dict]:
             "reason": st.sampled_from(TEARDOWN_REASONS),
             "passed": st.booleans(),
         })
+    if etype == "resume.allowed":
+        return st.fixed_dictionaries({"release_id": ids("release"),
+                                      "by": st.sampled_from(("person", "program"))})
+    if etype == "resume.recorded":
+        return st.fixed_dictionaries({"attempt_id": ids("attempt"), "reason": st.just("why"),
+                                      "outcome": st.sampled_from(RESUME_OUTCOMES),
+                                      "at": st.just(1_800_000_000.0)})
     if etype == "work.synced":
         return st.fixed_dictionaries({
             "work": st.sampled_from(["lanectl#1", "homelab-analytics#1553"]),

@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import (adapters, capacity, decisions, delivery_policy, deploy, evaluator, fenced_train, gatejobs,
+from . import (adapters, capacity, decisions, delivery_policy, limits, resume, deploy, evaluator, fenced_train, gatejobs,
                report, sandbox as sandboxing, work)
 from .config import RepoSpec, load_lane, load_releases, load_repos, match
 from .contracts import LaneRevision, WorkRelease
@@ -348,8 +348,21 @@ def _retry_admission(fn):
     return bounded_retry
 
 
+def cap_usage(events: list[dict], items: dict, lane_name: str) -> tuple[int, int, int]:
+    """``(running, claimed today, accepted but unlanded)`` against the lane's static caps."""
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    running = sum(1 for v in items.values() if v.state == "claimed")
+    infra = {a["attempt_id"] for v in items.values() for a in v.attempts if a.get("infra")}
+    claimed_today = sum(1 for e in events if e["type"] == "item.claimed"   # infra failures cost nothing
+                        and e["ts"].startswith(today) and e["data"]["lane"] == lane_name
+                        and e["data"]["attempt_id"] not in infra)
+    unlanded = sum(1 for v in items.values() if v.state in ("candidate", "in-train"))
+    return running, claimed_today, unlanded
+
+
 @_retry_admission
-def admit(lane_name: str, log: EventLog, only: str | None = None) -> Claim | str:
+def admit(lane_name: str, log: EventLog, only: str | None = None, *,
+          resume_permission: bool = False) -> Claim | str:
     """Return a Claim, or a string saying why nothing was admitted.
 
     Static caps decide admission.  Whenever at least one release is ready the
@@ -362,13 +375,7 @@ def admit(lane_name: str, log: EventLog, only: str | None = None) -> Claim | str
         sync_releases(log, releases)
         events = log.read()
         items = project_items(events)
-        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-        running = sum(1 for v in items.values() if v.state == "claimed")
-        infra = {a["attempt_id"] for v in items.values() for a in v.attempts if a.get("infra")}
-        claimed_today = sum(1 for e in events if e["type"] == "item.claimed"   # infra failures cost nothing
-                            and e["ts"].startswith(today) and e["data"]["lane"] == lane.lane
-                            and e["data"]["attempt_id"] not in infra)
-        unlanded = sum(1 for v in items.values() if v.state in ("candidate", "in-train"))
+        running, claimed_today, unlanded = cap_usage(events, items, lane.lane)
         ready: list[tuple[WorkRelease, ItemView]] = []
         skipped = []
         for rel in releases:
@@ -470,6 +477,7 @@ def admit(lane_name: str, log: EventLog, only: str | None = None) -> Claim | str
                 "lane_digest": lane.digest, "effective_policy": binding, "model": model, "worker": worker,
                 "release_revision": rel.revision, "base_sha": rel.base_sha,
                 "prompt_feedback_version": 1,
+                **({"resume_permission": True} if resume_permission else {}),
                 "branch": f"lane/{attempt_id}", "runner_process": identity,
                 "worker_unit": worker_unit if lane.sandbox.get("mode") == "systemd-run" else None}, item_id=rel.id)
             reserve_capacity(log, events, rel, provider_for(model), attempt_id)
@@ -895,6 +903,10 @@ def execute(c: Claim, log: EventLog, adapter_fn=None, *, lease_guard=None,
     main_before = _main_fingerprint(repo)
     started = time.monotonic()
     fn = adapter_fn or adapters.ADAPTERS[c.worker]
+    if claim is not None and claim.get("resumes_attempt_id"):
+        log.append("resume.recorded", {"attempt_id": claim["resumes_attempt_id"], "outcome": "launched",
+                   "reason": "provider about to be asked", "claim": c.attempt_id, "at": resume.clock()},
+                   item_id=rel.id)
     try:
         if sb.mode == "appservice":
             from .adapters_opencode import run_appservice_opencode
@@ -925,7 +937,9 @@ def execute(c: Claim, log: EventLog, adapter_fn=None, *, lease_guard=None,
     breach = main_changed and sb.mode == "none"
     # a worker may leave build junk; collect only what git would track
     head = _commit_all(wt, f"lane(attempt): {c.attempt_id} [{c.model}]")
-    log.append("attempt.finished", {"attempt_id": c.attempt_id, "outcome": res.outcome,
+    limit = None if breach else resume.stop_record(c.model, res.outcome, res.exit_code, res.provider_error)
+    error = {"provider_error": res.provider_error[:500]} if res.provider_error else {}
+    log.append("attempt.finished", {**error, **({"limit": limit} if limit else {}), "attempt_id": c.attempt_id, "outcome": res.outcome,
                "exit_code": res.exit_code, "head_sha": head, "seed_sha": seed_sha,
                "elapsed_s": elapsed, "escalation_reason": res.escalation_reason,
                "final_tail": res.final_tail[-1500:], "isolation_breach": breach,
@@ -950,6 +964,8 @@ def execute(c: Claim, log: EventLog, adapter_fn=None, *, lease_guard=None,
         res = adapters.AdapterResult("failed", res.exit_code, res.final_tail, None)
         gates = {}
         head = seed_sha   # never gate or land work produced during a breach
+    elif limit:
+        gates = {}   # interrupted work is never judged; a new attempt redoes it
     elif res.outcome == "failed" and head == seed_sha:
         gates = {}   # nothing to gate; decide() classifies this as infra
     else:
@@ -963,6 +979,11 @@ def execute(c: Claim, log: EventLog, adapter_fn=None, *, lease_guard=None,
                                            changed=head != seed_sha, policy_mode=lane.delivery_policy)
     if breach:
         reasons = ["infra: isolation breach - main checkout changed during the attempt; inspect it"]
+    if limit:   # parked, so that only `resume` or a person takes it again
+        dec, follow = "rejected", "park"
+        reasons = [f"infra: {limit['provider']} usage limit reached; see `lanectl resume`"]
+    elif res.outcome == "failed" and limits.looks_related(res.provider_error):
+        reasons.append("provider error not recognised as a usage limit; treated as a failure")
     if lease_guard is not None:
         lease_guard.assert_active()
     record_decision(log, item_id=rel.id, attempt_id=c.attempt_id, model=c.model,

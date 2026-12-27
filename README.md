@@ -22,6 +22,7 @@ lanectl deploy run <train_id>          # repos with [deploy]: dev deploy + healt
 lanectl deploy list | reap             # live dev deploys; tear down expired/landed/superseded
 lanectl lanes | report | view --html out.html   # caps, precision and cost, management page
 lanectl allowance [--read-codex]       # subscription use and resets as the providers report them
+lanectl resume [allow|cancel|run]      # work stopped by a usage limit: what waits, until when, why
 lanectl tui --repo R                   # read-only Ready/Active/Verification TUI (? keys, --plain for a table)
 lanectl focus <id> [--role integrator]  # attribute this Claude session's usage to a release
 lanectl tick                           # doctor + deploy reap + run (contrib/systemd timer)
@@ -49,6 +50,35 @@ stdin to stdout and stores its `rate_limits` on the way (`input=$(statusline-hea
 always silent, always exit 0). Codex is asked once per `lanectl allowance --read-codex`.
 Several subscriptions on one machine need `$LANECTL_ALLOWANCE_ACCOUNT` set to a plain label
 in each. Readings are shown beside the ledger estimate; no admission decision uses them.
+
+### After a usage limit
+
+An attempt that a subscription limit stops is parked as waiting. With permission it continues
+by itself after the reset, on the next `lanectl tick` (or `lanectl resume run`):
+
+```sh
+lanectl tick --resume-after-limit      # what this run claims may continue once (also on `run`)
+lanectl resume allow <release>...      # or give one release one automatic start
+lanectl resume                         # what waits, since when, until when, why
+lanectl resume cancel <release>...
+```
+
+- "Continue" is a new attempt of the same release revision, model and lane revision from the
+  same base commit, linked to the stopped one. Files the stopped attempt wrote are not carried
+  over (they stay on its `lane/` branch).
+- One permission is one start. A second limit needs a new one. A release gets at most 2
+  automatic starts in 5 hours and 6 in 7 days; after that only `resume allow` typed on a
+  terminal clears it.
+- Only the provider's own error message counts as a limit (Claude Code's error result,
+  OpenCode's `error` event). A sign-in fault, a spending limit, a bare 429 or anything unclear
+  is an ordinary failure, and the run says so when the message looked related. Codex through
+  `agentops dispatch run` passes no error message, so its limits are ordinary failures.
+- A reset time without a zone is read as UTC and marked. With no readable reset time the
+  entry waits for an `allowance` reading taken after the stop, and goes to you after 8 days.
+- It does not start when an API key variable that would bill per use is set, or when the
+  account label or sign-in directory differs from the stopped attempt's. It cannot see what a
+  provider's own settings bill (extra usage, "use balance").
+- Recording these events means an older lanectl can no longer read that event log.
 
 State: `$LANECTL_STATE` (default `~/.local/state/lanectl/events.jsonl`).
 Governance and backlog: `$LANECTL_HOME` (a checkout of this repo's main).

@@ -48,6 +48,7 @@ GROUPS = (
                    ("claim-hold", "advanced claim-only hold"),
                    ("claim-run", "preview or execute one coordinated claim"),
                    ("review-progress", "record judgment after a failed attempt"),
+                   ("resume", "work stopped by a usage limit"),
                    ("windows", "detect provider window exhaustion"),
                    ("resident", "inspect and operate bounded resident episodes"))),
     ("Land to main", (("candidates", "attempts waiting for a train"),
@@ -183,7 +184,7 @@ def _fill_help(parser, path=()) -> None:
 
 
 def _needs_home(cmd: str) -> bool:
-    return cmd in {"status", "ready", "candidates", "backlog", "lanes", "run"}
+    return cmd in {"status", "ready", "candidates", "backlog", "lanes", "run", "resume"}
 
 
 def _check_home() -> None:
@@ -246,6 +247,8 @@ def _build_parser():
     r.add_argument("--lane", default="implement", help="lane to claim from (default implement)")
     r.add_argument("--item", help="only claim this release id")
     r.add_argument("--max", type=int, default=1, help="attempts to run sequentially (default 1)")
+    r.add_argument("--resume-after-limit", action="store_true",
+                   help="work claimed now may continue once by itself after a usage limit")
     rd = sub.add_parser("ready", help="Definition-of-Ready report for every release")
     rd.add_argument("--lane", default="implement", help="lane to check against (default implement)")
     rd.add_argument("--all", action="store_true", help="include landed releases")
@@ -331,7 +334,8 @@ def _dispatch(a, handlers) -> int:
 
     if a.cmd == "run":
         for _ in range(a.max):
-            c = runner.admit(a.lane, log, only=a.item)
+            allow = {"resume_permission": True} if a.resume_after_limit else {}
+            c = runner.admit(a.lane, log, only=a.item, **allow)
             if isinstance(c, str):
                 print(c)
                 return 0
