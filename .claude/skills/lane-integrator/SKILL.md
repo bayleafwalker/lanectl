@@ -65,12 +65,12 @@ lanectl recheck <train_id>               # records the passing check for the exa
 
 `governance/integrator.toml`: `allowed_fix_classes`; `fix_budget_lines` (30,
 added + deleted, cumulative) except for `unlimited_fix_classes` (`model-error`).
-Code checks class and cap only headless: check them yourself before `land`.
-`land` refuses a repair outside the release scope, on protected or acceptance
-files, with test edits, skip markers, dependencies, symlinks or binaries. Never
-get around it: `lanectl reject`, or leave it to the user. lanectl 0.4.0 and older
-do not refuse, so make no `model-error` repair with them. Keep the attribution
-and attempt count; read every repair diff; then run every delivery gate.
+`land` enforces both, refuses unlabelled repairs, and refuses a repair outside
+release scope, on protected or acceptance files, changing an existing test file,
+or with skip markers, dependencies, symlinks or binaries. Never get around it:
+`lanectl reject`, or leave it to the user. The class is your title; title truly.
+lanectl 0.4.0 and older refuse none of this: make no `model-error` repair with them.
+Read every repair diff; then run every delivery gate.
 
 ## 5. Land or reject the train
 

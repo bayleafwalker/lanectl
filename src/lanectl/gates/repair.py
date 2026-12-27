@@ -8,18 +8,22 @@ rules as a worker's diff (``diffpolicy.evaluate``), without its size budget.
 """
 from __future__ import annotations
 
+import os
+import re
 import subprocess
 
 from .. import delivery_policy
-from ..config import load_lane, load_releases
+from ..config import load_lane, load_releases, match
 from . import diffpolicy
 
 _LINK_MODES = ("120000", "160000")   # symlink, submodule
+_TEST_NAME = re.compile(r"(?m)^[ \t\f]*(?:(?:async[ \t]+)?def|class)[ \t]+([Tt]est\w*)|^[ \t\f]*(test\w*)[ \t]*=")
 
 
 def _git(repo, *args: str) -> str:
     p = subprocess.run(["git", "-C", str(repo), "-c", "user.name=lanectl", "-c",
-                        "user.email=lanectl@localhost", *args], capture_output=True, text=True)
+                        "user.email=lanectl@localhost", *args], capture_output=True, text=True,
+                       env=dict(os.environ, GIT_NO_REPLACE_OBJECTS="1"))
     if p.returncode:
         raise ValueError(f"git {args[0]} failed: {(p.stderr or p.stdout).strip()[-200:]}")
     return p.stdout
@@ -34,13 +38,23 @@ def _gated_work(repo, base: str, heads: list[str]) -> str:
     return commit
 
 
-def _violations(repo, old: str, new: str, rules: list, acceptance: set) -> list[str]:
-    """``rules`` are (release, lane) pairs; a path must satisfy at least one of them."""
-    fields = _git(repo, "diff", "--no-renames", "--raw", "-z", old, new).split("\0")
+def _redefines_a_test(repo, old: str, new: str, path: str) -> bool:
+    before, after = ([a or b for a, b in _TEST_NAME.findall(diffpolicy.git_raw(repo, "cat-file", "blob", f"{ref}:{path}"))]
+                     for ref in (old, new))
+    return any(after.count(name) > max(1, before.count(name)) for name in set(after))
+
+
+def _violations(repo, old: str, new: str, rules: list, acceptance: set, gated: str) -> list[str]:
+    """``rules`` are (release, lane) pairs; a path must satisfy at least one of them.
+
+    *gated* is the accepted work: a test file that is in it may not be changed.
+    """
+    fields = _git(repo, *diffpolicy.DIFF, "--raw", "-z", old, new).split("\0")
     links = {path for info, path in zip(fields[::2], fields[1::2])
              if any(mode in _LINK_MODES for mode in info.lstrip(":").split()[:2])}
-    numstat = _git(repo, "diff", "--no-renames", "--numstat", "-z", old, new).split("\0")
+    numstat = _git(repo, *diffpolicy.DIFF, "--numstat", "-z", old, new).split("\0")
     binary = {row.split("\t", 2)[2] for row in numstat if row.startswith("-\t-\t")}
+    existing = set(_git(repo, "ls-tree", "-r", "-z", "--name-only", gated).split("\0"))
     found = []
     changes = {c.path: c for c in diffpolicy.collect(repo, old, new)}
     for path in fields[1::2]:
@@ -53,23 +67,61 @@ def _violations(repo, old: str, new: str, rules: list, acceptance: set) -> list[
         elif path not in changes:
             found.append(f"unreadable-path: {path!r}")
         else:
-            results = [[v for v in diffpolicy.evaluate([changes[path]], rel, lane, (), protected)
-                        if not v.startswith("size-budget:")] for rel, lane, protected in rules]
+            results = []
+            for rel, lane, protected in rules:
+                broken = [v for v in diffpolicy.evaluate([changes[path]], rel, lane, (), protected)
+                          if not v.startswith("size-budget:")]
+                if path in existing and match(path, lane.test_globs):
+                    if not rel.allow_test_edits:
+                        broken.append(f"existing-test-modified: {path}")
+                    if changes[path].status == "M" and _redefines_a_test(repo, old, new, path):
+                        broken.append(f"test-redefined: {path}")
+                results.append(list(dict.fromkeys(broken)))
             if all(results):
                 found.extend(v.replace("protected-review:", "protected-path:") for v in results[0])
+    return found
+
+
+def _gated_heads(events: list[dict]) -> dict[str, str]:
+    return {e["data"]["attempt_id"]: e["data"]["head_sha"] for e in events
+            if e.get("type") == "attempt.finished" and (e.get("data") or {}).get("head_sha")}
+
+
+def unlabelled(repo, events: list[dict], train: dict, tip: str) -> list[str]:
+    """Repairs on the train that carry no class: plain commits and hand-changed merges.
+
+    A train whose gated work is unknown is left to ``check``, which refuses it.
+    """
+    heads = _gated_heads(events)
+    attempts = train.get("attempts") or []
+    if not attempts or any(a not in heads for a in attempts):
+        return []
+    path = repo.path
+    gated = _gated_work(path, train["base_sha"], [heads[a] for a in attempts])
+    found = []
+    for row in _git(path, "rev-list", "--parents", f"{gated}..{tip}").splitlines():
+        commit, *parents = row.split()
+        if len(parents) == 1:
+            subject = _git(path, "cat-file", "commit", commit).partition("\n\n")[2].split("\n", 1)[0]
+            if not (subject.startswith("fix(") and "): [" in subject):
+                found.append(f"unlabelled repair commit {commit[:12]}")
+            continue
+        # A merge is the train's own only if it is exactly what merging its parents gives.
+        try:
+            automatic = _git(path, "merge-tree", "--write-tree", *parents).split()[0] if len(parents) == 2 else None
+        except ValueError:
+            automatic = None
+        if automatic != _git(path, "rev-parse", f"{commit}^{{tree}}").strip():
+            found.append(f"unlabelled repair in merge commit {commit[:12]}")
     return found
 
 
 def check(repo, events: list[dict], train: dict, tip: str) -> list[str]:
     """Why *tip* may not land, or nothing. *repo* is the train's ``RepoSpec``."""
     try:
-        heads, claims = {}, {}
-        for event in events:
-            data = event.get("data") or {}
-            if event.get("type") == "attempt.finished" and data.get("head_sha"):
-                heads[data["attempt_id"]] = data["head_sha"]
-            elif event.get("type") == "item.claimed":
-                claims[data["attempt_id"]] = (event["item_id"], data)
+        heads = _gated_heads(events)
+        claims = {e["data"]["attempt_id"]: (e["item_id"], e["data"]) for e in events
+                  if e.get("type") == "item.claimed"}
         missing = [a for a in train["attempts"] if a not in heads]
         if missing:
             if tip == train["base_sha"]:     # the train adds nothing to main
@@ -78,7 +130,7 @@ def check(repo, events: list[dict], train: dict, tip: str) -> list[str]:
         base = train["base_sha"]
         gated = _gated_work(repo.path, base, [heads[a] for a in train["attempts"]])
         plain = _git(repo.path, "rev-list", "--no-merges", f"{gated}..{tip}")
-        if not plain and not _git(repo.path, "diff", "--no-renames", "--raw", gated, tip):
+        if not plain and not _git(repo.path, *diffpolicy.DIFF, "--raw", gated, tip):
             return []
 
         releases = {r.id: r for r in load_releases()}
@@ -95,16 +147,16 @@ def check(repo, events: list[dict], train: dict, tip: str) -> list[str]:
             rules[attempt] = (release, lane, repo.protected_paths)
         acceptance = {f for release, _, _ in rules.values() for f in release.acceptance.files}
 
-        found = _violations(repo.path, gated, tip, list(rules.values()), acceptance)
+        found = _violations(repo.path, gated, tip, list(rules.values()), acceptance, gated)
         # A labelled repair is also held to the scope of the attempt it names, commit by commit.
-        for row in _git(repo.path, "log", "--format=%H %s", f"{gated}..{tip}").splitlines():
+        for row in _git(repo.path, "log", "--no-show-signature", "--format=%H %s", f"{gated}..{tip}").splitlines():
             commit, subject = row.split(" ", 1)
             if subject.startswith("fix(") and "): [" in subject:
                 attempt = subject[4:subject.index(")")]
                 if attempt not in rules:
                     found.append(f"unknown-scope: {commit[:12]} names {attempt}, not in this train")
                 else:
-                    found.extend(_violations(repo.path, f"{commit}^", commit, [rules[attempt]], acceptance))
+                    found.extend(_violations(repo.path, f"{commit}^", commit, [rules[attempt]], acceptance, gated))
         return list(dict.fromkeys(found))
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
         return [f"uncheckable: {type(exc).__name__}: {exc}"]

@@ -1348,7 +1348,8 @@ def land(log: EventLog, train_id: str) -> str:
                 return f"{train_id}: failed recheck; not landing"
         d = dict(d, checked_sha=tip)
         log.append("train.built", d)
-    refused = repair.check(repo, events, d, tip)
+    from . import integrator
+    refused = repair.check(repo, events, d, tip) or integrator._fix_warnings(repo, d, events, integrator._authority())
     if refused:
         return repair_refusal(train_id, refused)
     requires_deploy = repo.deploy is not None

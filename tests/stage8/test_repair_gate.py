@@ -1,5 +1,6 @@
 """A repair that leaves the work's paths is refused at landing, whatever it is titled."""
 from pathlib import Path
+import shutil
 import subprocess
 
 import pytest
@@ -7,8 +8,10 @@ import pytest
 from lanectl import integrator, runner
 from lanectl.adapters import AdapterResult
 from lanectl.events import project_items
+from lanectl.gates import diffpolicy
 
 ACCEPTANCE = 'tests/test_acc_repair_proof.py'
+ROOT = Path(__file__).resolve().parents[2]
 
 
 def git(path, *args):
@@ -49,6 +52,8 @@ def train(estate, request):
     """A passing, unlanded train of one attempt scoped to src/** and tests/**."""
     repo, release, log = estate
     (repo / '.git' / 'info' / 'exclude').write_text('__pycache__/\n')   # git add -A, without test litter
+    import os
+    shutil.copy(ROOT / 'governance' / 'integrator.toml', Path(os.environ['LANECTL_HOME']) / 'governance')
     release('repair-proof', 'from calc import sub\n\ndef test_sub():\n    assert sub(5, 3) == 2\n')
 
     def worker(*, worktree, **kw):
@@ -197,3 +202,98 @@ def test_headless_cycle_refuses_before_landing(train, monkeypatch):
     lines = integrator.cycle(train.log)
     assert any('repair refused' in line for line in lines), lines
     assert git(train.repo, 'rev-parse', 'main') == train.main
+
+
+def test_spec_gap_cap_applies_by_hand(train):
+    train.write('src/repair.py', 'X = [\n' + '    1,\n' * 200 + ']\n')
+    train.commit('fix(repair-proof-a1): [spec-gap] big')
+    train.assert_refused('exceeds allowed class or size')
+
+
+def test_unlisted_class_is_refused_by_hand(train):
+    train.write('src/repair.py', 'X = 1\n')
+    train.commit('fix(repair-proof-a1): [other] small')
+    train.assert_refused('exceeds allowed class or size')
+
+
+def test_small_spec_gap_lands_by_hand(train):
+    train.write('src/repair.py', 'X = 1\n')
+    train.commit('fix(repair-proof-a1): [spec-gap] small')
+    assert train.land().startswith('landed')
+
+
+def test_unlabelled_commit_inside_the_scope(train):
+    train.write('src/repair.py', 'X = 1\n')
+    train.commit('tidy up')
+    train.assert_refused('unlabelled repair commit')
+
+
+def test_hand_changed_merge_inside_the_scope(train):
+    train.write('src/repair.py', 'X = 1\n')
+    git(train.wt, 'add', '-A')
+    git(train.wt, 'commit', '-q', '--amend', '--no-edit')
+    train.assert_refused('unlabelled repair in merge commit')
+
+
+@pytest.mark.parametrize('added', ['\n\ndef test_add():\n    pass\n', '\nX = 1\n'])
+def test_lines_appended_to_an_existing_test(train, added):
+    path = train.wt / 'tests' / 'test_calc.py'
+    path.write_text(path.read_text() + added)
+    train.commit()
+    train.assert_refused('existing-test-modified: tests/test_calc.py')
+
+
+def test_redefined_test_is_refused_even_when_edits_are_allowed(train):
+    release = Path(__import__('os').environ['LANECTL_HOME']) / 'backlog' / 'repair-proof' / 'release.toml'
+    release.write_text(release.read_text().replace('data_class = "public"\n', 'data_class = "public"\nallow_test_edits = true\n'))
+    path = train.wt / 'tests' / 'test_calc.py'
+    path.write_text(path.read_text() + '\n\ndef test_add():\n    pass\n')
+    train.commit()
+    train.assert_refused('test-redefined: tests/test_calc.py')
+
+
+def test_new_test_file_may_be_built_up_over_two_repairs(train):
+    train.write('tests/test_new.py', 'def test_one():\n    pass\n')
+    train.commit()
+    train.write('tests/test_new.py', 'def test_one():\n    pass\n\n\ndef test_two():\n    pass\n')
+    train.commit()
+    assert train.land().startswith('landed')
+
+
+@pytest.mark.parametrize('hidden', ['noprefix', 'replace', 'submodule'])
+def test_local_git_settings_cannot_hide_a_repair(train, hidden):
+    if hidden == 'noprefix':
+        git(train.repo, 'config', 'diff.noprefix', 'true')
+        train.write('tests/test_more.py', 'import pytest\npytest.skip("x", allow_module_level=True)\n')
+        train.commit()
+        train.assert_refused('forbidden-pattern: tests/test_more.py')
+    elif hidden == 'replace':
+        clean = git(train.wt, 'rev-parse', 'HEAD')
+        train.write('notes.txt', 'x\n')
+        train.commit()
+        # every reader that honours replace refs now sees the clean commit's content
+        git(train.repo, 'replace', git(train.wt, 'rev-parse', 'HEAD'), clean)
+        git(train.wt, 'reset', '-q', '--hard', '--no-recurse-submodules')
+        assert 'out-of-scope: notes.txt' in runner.repair.check(
+            runner.load_repos()['target'], train.log.read(),
+            [e['data'] for e in train.log.read() if e['type'] == 'train.built'][-1],
+            git(train.repo, 'rev-parse', f'train/{train.id}'))
+    else:
+        git(train.repo, 'config', 'diff.ignoreSubmodules', 'all')
+        head = git(train.wt, 'rev-parse', 'HEAD')
+        git(train.wt, 'update-index', '--add', '--cacheinfo', f'160000,{head},src/sub')
+        git(train.wt, 'commit', '-qm', 'fix(repair-proof-a1): [model-error] sub')
+        (train.wt / 'src' / 'sub').mkdir()
+        train.assert_refused('symlink-or-submodule: src/sub')
+
+
+@pytest.mark.parametrize('content', ['++ x\npytest.skip("x")\n', 'x = 1\n\fpytest.skip("x")\n',
+                                     'x = 1\rpytest.skip("x")\n'])
+def test_skip_marker_cannot_hide_from_the_worker_gate_either(tmp_path, content):
+    git(tmp_path, 'init', '-qb', 'main')
+    git(tmp_path, 'commit', '-qm', 'base', '--allow-empty')
+    (tmp_path / 'test a.py').write_bytes(content.encode())
+    git(tmp_path, 'add', '-A')
+    git(tmp_path, 'commit', '-qm', 'work')
+    change, = diffpolicy.collect(tmp_path, 'HEAD^', 'HEAD')
+    assert any('pytest.skip(' in line for line in change.added_lines)

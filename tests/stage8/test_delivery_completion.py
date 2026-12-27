@@ -2,6 +2,7 @@
 from dataclasses import replace
 from types import SimpleNamespace
 from pathlib import Path
+import os
 import subprocess
 
 from lanectl import runner, work
@@ -137,6 +138,9 @@ def test_completed_deploy_landing_replays_after_teardown(estate,tmp_path):
 
 def test_fixed_train_needs_fresh_recheck(estate):
     repo,release,log=estate
+    # a repair lands only under an authority that lists its class
+    (Path(os.environ['LANECTL_HOME'])/'governance'/'integrator.toml').write_text(
+        'allowed_fix_classes = ["spec-gap"]\nfix_budget_lines = 30\n')
     release('fix-proof','def test_ok():\n    assert True\n')
     base=_head(repo);attempt=_train(log,repo,'fix-proof',base)
     log.append('attempt.finished',{'attempt_id':attempt,'outcome':'done','exit_code':0,'head_sha':base},item_id='fix-proof')

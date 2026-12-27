@@ -60,7 +60,7 @@ after execution: deterministic evaluation, train check, optional dev deploy,
 local landing, then canonical GitHub PR publication where configured. Required
 CI must pass for the exact PR head. Governance parks remain interactive; the
 executor applies no fixes beyond the configured class and line budget, and
-`lanectl land` refuses a repair outside the release scope or on protected paths.
+`lanectl land` refuses a repair outside the release scope, on protected paths or existing tests.
 
 Landing receipts now include the immutable `landed_sha` and `work_request`.
 `train.built.checked_sha` binds successful checks to a commit. Failed or changed

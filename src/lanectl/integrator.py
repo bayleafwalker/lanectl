@@ -14,6 +14,7 @@ import socket
 from pathlib import Path
 
 from . import deploy, evaluator, landing, runner, work
+from .gates import repair
 from .config import home, load_releases, load_repos
 from .events import project_items
 
@@ -108,12 +109,16 @@ def publish(repo, train_id, sha, *, run=subprocess.run, required_check=None, ver
 
 
 def _fix_warnings(repo, train, events, authority):
+    """Why the class rules hold this train: the same check headless and by hand."""
+    found = repair.unlabelled(repo, events, train, f"train/{train['train_id']}")
+    if found:
+        return found
     counts = {}
     for e in events:
         if e['type'] != 'integrator.fix' or e['data'].get('train_id') != train['train_id']:
             continue
         commit = e['data']['commit']
-        lines = runner.git(repo.path, 'show', '--format=', '--numstat', commit)
+        lines = runner.git(repo.path, 'show', '--format=', '--numstat', '--no-show-signature', '--no-textconv', '-M', commit)
         counts[commit] = sum(int(n) for row in lines.splitlines() for n in row.split('\t')[:2] if n.isdigit())
     # Read fixes from the train itself as well; receipts are normally emitted
     # only at land, so relying solely on recorded fixes would miss new ones.
@@ -124,7 +129,7 @@ def _fix_warnings(repo, train, events, authority):
         if not subject.startswith('fix(') or '): [' not in subject:
             continue
         cls = subject.split('): [', 1)[1].split(']', 1)[0]
-        nums = runner.git(repo.path, 'show', '--format=', '--numstat', commit)
+        nums = runner.git(repo.path, 'show', '--format=', '--numstat', '--no-show-signature', '--no-textconv', '-M', commit)
         count = sum(int(n) for line in nums.splitlines() for n in line.split('\t')[:2] if n.isdigit())
         if cls in authority.get('unlimited_fix_classes', ()) and cls in authority['allowed_fix_classes']:
             continue

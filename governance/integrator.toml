@@ -11,7 +11,7 @@ fix_budget_lines = 30
 # gate-gap keep the cap.
 unlimited_fix_classes = ["model-error"]
 # Fix classes the integrator may apply itself; anything else goes back to a lane.
-# Classes and the cap are enforced by the headless integrator only. What a repair
-# may touch is refused by `lanectl land` itself (src/lanectl/gates/repair.py).
+# `lanectl land` enforces the classes and the cap, by hand and headless, and refuses
+# unlabelled repairs and paths a repair may not touch (src/lanectl/gates/repair.py).
 # autonomous_classes is separate and stays empty.
 allowed_fix_classes = ["spec-gap", "gate-gap", "model-error"]
