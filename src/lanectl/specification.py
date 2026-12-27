@@ -27,7 +27,7 @@ from .contracts import check_id
 from .gates.failonbase import run_tests_at
 from .lint_release import classify_failure
 from .ready import _first_party
-from .sandbox import from_lane
+from .sandbox import from_lane, require_shim
 
 SCHEMA = 'lanectl-specification/v1'
 MAX_RESPONSE_BYTES = 65536
@@ -119,6 +119,8 @@ def _invoke(repo, lane, base_sha, model, prompt, *, adapter_fn=None, proposal=No
             env['PATH'] = f'{shims}{os.pathsep}{env.get("PATH", "")}'
         fn = adapter_fn or adapters.ADAPTERS[adapters.worker_for(model)]
         local_args = {'sandbox': sb} if adapters.worker_for(model) == 'local' else {}
+        if shims and adapter_fn is None and adapters.worker_for(model) in ('opencode', 'codex', 'claude'):
+            require_shim(shims, adapters.worker_for(model), env, wt)
         if adapter_fn is None:
             local_args['stop_callback'] = sb.cancel
         result = fn(model=model, worktree=wt, prompt=prompt,
@@ -160,7 +162,10 @@ def _proposal(raw, repo, base):
             entry = _git(repo.path, 'ls-tree', base, '--', prefix)
             if entry and (entry.startswith('120000') or i == len(path.parts)):
                 raise ValueError(f'acceptance path already exists or traverses a symlink: {name}')
-        compile(content, name, 'exec')
+        try:
+            compile(content, name, 'exec')
+        except SyntaxError as error:
+            raise ValueError(f'invalid acceptance test syntax: {name}:{error.lineno or 1}') from None
     return raw
 
 
@@ -265,7 +270,11 @@ def draft_intent(release_id, *, repo_name, title, intent, scope, author_model,
         instructions + json.dumps(request), adapter_fn=fn, timeout_s=timeout_s)
     proposal = _proposal(proposal, repo, base)
     review_prompt = ('You are the adversarial reviewer, independent of the acceptance author. '
-        'Read .lanectl-spec/proposal.json and this repository. Try to pass the tests trivially '
+        'Read .lanectl-spec/proposal.json and this repository. The tests mapping holds the '
+        'complete source for proposed new files whose paths are expected to be absent from the base checkout. '
+        'Inspect the supplied test source against the base implementation. '
+        'The release owner runs the independent base check after review. '
+        'Try to pass the tests trivially '
         '(constant results, ignored inputs, mocks replacing the subject), identify missing '
         'outcome assertions and incorrect expected base failures. Do not change the proposal '
         'or repository or execute the generated tests. Write only .lanectl-spec/response.json '

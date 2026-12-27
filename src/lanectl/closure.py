@@ -24,6 +24,26 @@ def _digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 
 
+def _fix_evidence(data):
+    return dict(attempt_id=data['attempt_id'], commit=data.get('commit'), fix_class=data['fix_class'])
+
+
+def _matched_fixes(events, refs):
+    if not isinstance(refs, list) or not refs or not all(isinstance(ref, str) for ref in refs):
+        raise ValueError('closure fix evidence could not be matched')
+    expected = set(refs)
+    matches = {}
+    for event in events:
+        if event['type'] == 'integrator.fix':
+            fix = _fix_evidence(event['data'])
+            digest = _digest(fix)
+            if digest in expected:
+                matches[digest] = fix
+    if expected != matches.keys():
+        raise ValueError('closure fix evidence could not be matched')
+    return [matches[ref] for ref in sorted(expected)]
+
+
 def proposals(events):
     """Latest durable state per closure proposal, ordered by fingerprint."""
     rows = {}
@@ -64,8 +84,7 @@ def from_flags(events, *, min_recurrence=2):
         key = (kind, task_class)
         if key in active:
             continue
-        evidence = dict(attempt_id=aid, commit=data.get('commit'), fix_class=data['fix_class'])
-        ref = _digest(evidence)
+        ref = _digest(_fix_evidence(data))
         if ref not in consumed:
             groups.setdefault(key, {})[ref] = aid
     rows = []
@@ -109,7 +128,7 @@ def _intent(row):
 
 
 def draft(log, fingerprint, *, author_model, reviewer_model, scope,
-          lane_name='restricted', draft_fn=None):
+          lane_name='restricted', retry_rejected=None, draft_fn=None):
     """Link one independently reviewed draft; retry safely after process failure."""
     if not _first_party(author_model) or not _first_party(reviewer_model):
         raise ValueError('telemetry-derived maintenance intents are restricted')
@@ -123,19 +142,48 @@ def draft(log, fingerprint, *, author_model, reviewer_model, scope,
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise ValueError('closure proposal is already being drafted') from exc
-        row = next((r for r in proposals(log.read()) if r['fingerprint'] == fingerprint), None)
+        events = log.read()
+        row = next((r for r in proposals(events) if r['fingerprint'] == fingerprint), None)
         if row is None:
             raise ValueError('unknown closure proposal')
-        if row.get('action') == 'drafted':
-            return row
         release_id = f'closure-{fingerprint[:20]}'
         intent = _intent(row)
+        replacement = {}
+        if retry_rejected is not None:
+            if row.get('replaces_release_id') == retry_rejected:
+                return row
+            revision = row.get('draft_revision', 1)
+            prior_id = release_id if revision == 1 else f'{release_id}-r{revision}'
+            if (row.get('action') != 'drafted' or row.get('release_id') != prior_id
+                    or retry_rejected != prior_id):
+                raise ValueError('retry must name the current closure draft')
+            prior = home() / 'backlog' / prior_id
+            prior_release = load_release(prior)
+            evidence = json.loads((prior / specification.EVIDENCE_FILE).read_text())
+            review = evidence.get('review', {})
+            if (prior_release.id != prior_id or not prior_release.draft
+                    or evidence.get('release_digest') != specification.release_digest(prior)
+                    or review.get('verdict') != 'revise' or not isinstance(review.get('reason'), str)):
+                raise ValueError('retry requires an unchanged draft with a rejected review')
+            revision += 1
+            release_id = f'{release_id}-r{revision}'
+            intent += (f'\nPrior draft {prior_id} was rejected. Address this reviewer finding: '
+                       f'{review["reason"][:2000]}')
+            replacement = dict(draft_revision=revision, replaces_release_id=prior_id)
+        elif row.get('action') == 'drafted':
+            return row
+        legacy_intent = intent
+        fixes = _matched_fixes(events, row.get('evidence_refs'))
+        intent += ('\nInspect these recorded fixes before proposing acceptance: '
+                   + json.dumps(fixes, sort_keys=True, separators=(',', ':')))
         destination = home() / 'backlog' / release_id
         if destination.exists():
             # A crash may have happened after atomic draft creation but before
             # linking it into the log. Never overwrite a different planner draft.
             evidence = json.loads((destination / specification.EVIDENCE_FILE).read_text())
-            if (evidence.get('intent_digest') != hashlib.sha256(intent.encode()).hexdigest()
+            intent_digests = {hashlib.sha256(candidate.encode()).hexdigest()
+                              for candidate in (intent, legacy_intent)}
+            if (evidence.get('intent_digest') not in intent_digests
                     or evidence.get('release_digest') != specification.release_digest(destination)
                     or load_release(destination).id != release_id):
                 raise ValueError('existing draft does not match closure source evidence')
@@ -145,7 +193,7 @@ def draft(log, fingerprint, *, author_model, reviewer_model, scope,
                 repo_name=row['repo'], title=row['summary'], intent=intent, scope=scope,
                 author_model=author_model, reviewer_model=reviewer_model,
                 lane_name=lane_name, data_class='restricted', task_class='tooling')
-        result = dict(row, action='drafted', release_id=release_id, draft_path=str(path))
+        result = dict(row, action='drafted', release_id=release_id, draft_path=str(path), **replacement)
         with log.locked():
             log.append('triage.proposed', result)
         return result
@@ -163,6 +211,8 @@ def register(sub):
     draft_cmd.add_argument('--reviewer-model', required=True)
     draft_cmd.add_argument('--scope', action='append', required=True)
     draft_cmd.add_argument('--lane', default='restricted')
+    draft_cmd.add_argument('--retry-rejected', metavar='RELEASE_ID',
+                           help='regenerate the named rejected draft and retain its evidence')
     return {'closure': _cmd}
 
 
@@ -174,7 +224,8 @@ def _cmd(args, log):
             rows = proposals(log.read())
         else:
             rows = [draft(log, args.fingerprint, author_model=args.author_model,
-                reviewer_model=args.reviewer_model, scope=args.scope, lane_name=args.lane)]
+                reviewer_model=args.reviewer_model, scope=args.scope, lane_name=args.lane,
+                retry_rejected=args.retry_rejected)]
         print(json.dumps(rows, indent=2))
         return 0
     except (OSError, ValueError, KeyError) as exc:

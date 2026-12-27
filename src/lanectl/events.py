@@ -16,16 +16,20 @@ from .contracts import make_event, validate_event
 
 
 def state_dir() -> Path:
-    d = Path(os.environ.get("LANECTL_STATE", Path.home() / ".local/state/lanectl"))
+    # Absolute from here on: workers start in another directory, and sandbox shims live below it.
+    d = Path(os.environ.get("LANECTL_STATE", Path.home() / ".local/state/lanectl")).absolute()
     d.mkdir(parents=True, exist_ok=True)
     return d
 
 
 class EventLog:
-    def __init__(self, path: Path | None = None):
+    def __init__(self, path: Path | None = None, *, create: bool = True):
+        if not create and path is None:
+            raise ValueError("read-only event log requires an explicit path")
         self.path = path or state_dir() / "events.jsonl"
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.touch(exist_ok=True)
+        if create:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self.path.touch(exist_ok=True)
 
     @contextmanager
     def locked(self):
@@ -103,19 +107,31 @@ def project_items(events: list[dict]) -> dict[str, ItemView]:
         if t == "release.published":
             if d["revision"] > v.release_revision:
                 v.release_revision = d["revision"]
-                if v.state in ("ready", "requeued", "parked", "rejected"):
+                if v.state in ("ready", "requeued") or (v.state in ("parked", "rejected") and not d.get("preserve_terminal", False)):
                     v.state = "ready"   # a new revision makes a parked item ready again
         elif t == "item.claimed":
+            predecessor = d.get("replaces_attempt_id")
+            if predecessor is not None:
+                previous = v.open_attempt
+                if previous is None or previous["attempt_id"] != predecessor or predecessor == d["attempt_id"]:
+                    raise ValueError("replacement claim does not match the open predecessor")
+                previous.update(superseded=True, infra=True)
             a = dict(d, ts=ev["ts"], item_id=iid)
             v.attempts.append(a)
             by_attempt[d["attempt_id"]] = a
             v.state = "claimed"
         elif t == "attempt.finished":
+            if by_attempt.get(d["attempt_id"], {}).get("superseded"):
+                continue
             by_attempt.get(d["attempt_id"], {}).update(finished=d)
             v.state = "implemented"
         elif t == "gate.result":
+            if by_attempt.get(d["attempt_id"], {}).get("superseded"):
+                continue
             v.state = "gated"
         elif t == "decision.recorded":
+            if by_attempt.get(d["attempt_id"], {}).get("superseded"):
+                continue
             by_attempt.get(d["attempt_id"], {}).update(
                 decision=d["decision"],
                 infra=bool(d["reasons"]) and str(d["reasons"][0]).startswith("infra:"))
@@ -124,8 +140,12 @@ def project_items(events: list[dict]) -> dict[str, ItemView]:
         elif t == "item.landed":
             v.state = "landed"
         elif t == "item.parked":
+            if by_attempt.get(d.get("attempt_id"), {}).get("superseded"):
+                continue
             v.state, v.last_reason = "parked", d["reason"]
         elif t == "item.requeued":
+            if by_attempt.get(d.get("attempt_id"), {}).get("superseded"):
+                continue
             v.state, v.last_reason = "requeued", d["reason"]
     return items
 

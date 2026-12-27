@@ -22,6 +22,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from .child_process import communicate
+from .opencode_binary import host_opencode
 
 PROVIDER = 'lanectl-local'
 DEFAULT_LANE_HELPER = Path('/projects/dev/local-inference/scripts/lib/lane.py')
@@ -203,7 +204,7 @@ def run_local(*, model, worktree, prompt, status_file, timeout_s, external,
         helper = Path(os.environ.get('LANECTL_LOCAL_LANE_HELPER', DEFAULT_LANE_HELPER))
         if not helper.is_absolute() or not helper.is_file():
             raise ValueError('local inference lane helper is unavailable')
-        opencode = shutil.which('opencode')
+        opencode = shutil.which(host_opencode())
         if not opencode:
             raise ValueError('native OpenCode is unavailable')
         with local_relay(origin, timeout_s) as relay, tempfile.TemporaryDirectory(prefix='.lanectl-local-', dir=worktree) as temp:

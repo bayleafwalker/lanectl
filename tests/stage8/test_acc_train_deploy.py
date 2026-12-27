@@ -4,8 +4,11 @@ import subprocess
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import pytest
+
 from lanectl import cli, deploy, runner
 from lanectl.adapters import AdapterResult
+from lanectl.coordination import CoordinationError
 
 SUB_TEST = "from calc import sub\n\ndef test_sub():\n    assert sub(5, 3) == 2\n"
 
@@ -54,19 +57,35 @@ def _of(log, etype):
     return [e["data"] for e in log.read() if e["type"] == etype]
 
 
+def test_appservice_deploy_refuses_dirty_checked_worktree(estate, tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    out = _declare(tmp_path)
+    train = _train(estate, "dirty-appservice")
+    repos = deploy.load_repos()
+    repos["target"] = replace(repos["target"], train_isolation="appservice")
+    monkeypatch.setattr(deploy, "load_repos", lambda: repos)
+    (Path(train["worktree"]) / "unreviewed.txt").write_text("outside the checked commit")
+    assert "checkout is dirty" in deploy.deploy_train(estate[2], train["train_id"])
+    assert not (out / "deployed.txt").exists()
+    assert _of(estate[2], "train.deployed") == []
+
+
 def _main(repo):
     return subprocess.run(["git", "-C", repo, "rev-parse", "main"], capture_output=True, text=True).stdout
 
 
 def test_namespace_and_env_are_stripped(monkeypatch):
-    spec = type("S", (), {"env_allow": ("KEEP_ME", "UNSET_ONE"), "ttl_s": 60})()
+    spec = type("S", (), {"env_allow": ("KEEP_ME", "UNSET_ONE", "LANE_CHECKED_SHA"), "ttl_s": 60})()
     monkeypatch.setenv("KEEP_ME", "kept")
     monkeypatch.setenv("SECRET_TOKEN", "leak")
+    monkeypatch.setenv("LANE_CHECKED_SHA", "untrusted")
     monkeypatch.delenv("UNSET_ONE", raising=False)
     assert deploy.namespace("train-1") == "lane-dev-train-1"
     assert deploy.deploy_env(spec, "train-1") == {
         "KEEP_ME": "kept", "LANE_NAMESPACE": "lane-dev-train-1",
         "LANE_TRAIN_ID": "train-1", "LANE_TTL_S": "60"}
+    assert deploy.deploy_env(spec, "train-1", checked_sha="a" * 40)["LANE_CHECKED_SHA"] == "a" * 40
 
 
 def test_deploy_passes_records_event_and_sees_only_allowed_env(estate, tmp_path, monkeypatch):
@@ -131,3 +150,59 @@ def test_cli_run_and_down(estate, tmp_path, capsys):
     (down,) = _of(estate[2], "train.torn_down")
     assert down["reason"] == "manual"
     assert deploy.live(estate[2].read()) == {}
+
+
+def test_prepare_failure_keeps_train_pending_and_does_not_contact_deploy(estate, tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    out = _declare(tmp_path)
+    train = _train(estate, "prep-appservice")
+    subprocess.run(["git", "-C", train["worktree"], "clean", "-fd"], check=True, capture_output=True)
+    repos = deploy.load_repos()
+    config = repos["target"]
+    spec = replace(config.deploy, prepare_cmd=f'test -f {out}/ready && echo "$LANE_CHECKED_SHA" > {out}/prepared',
+                   cmd=f'test -f {out}/prepared && {config.deploy.cmd}')
+    repos["target"] = replace(config, train_isolation="appservice", deploy=spec)
+    monkeypatch.setattr(deploy, "load_repos", lambda: repos)
+    train_id = train["train_id"]
+
+    assert "preparation failed" in deploy.deploy_train(estate[2], train_id)
+    assert _of(estate[2], "train.deployed") == []
+    assert _of(estate[2], "train.torn_down") == []
+    assert not (out / "deployed.txt").exists()
+
+    (out / "ready").touch()
+
+    class Guard:
+        def assert_active(self):
+            if (out / "prepared").exists():
+                raise CoordinationError("lease lost during preparation")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(runner._owner_context, "guard", Guard(), raising=False)
+        with pytest.raises(CoordinationError, match="lease lost during preparation"):
+            deploy.deploy_train(estate[2], train_id)
+    assert not (out / "deployed.txt").exists()
+    assert _of(estate[2], "train.deployed") == []
+
+    assert "deployed to" in deploy.deploy_train(estate[2], train_id)
+    assert (out / "prepared").read_text().strip() == train["checked_sha"]
+    assert _of(estate[2], "train.deployed")[-1]["passed"]
+
+
+def test_namespace_change_requires_cleanup_in_recorded_namespace(estate, tmp_path):
+    out = _declare(tmp_path)
+    train_id = _train(estate, "namespace-change")["train_id"]
+    log = estate[2]
+    config = Path(os.environ["LANECTL_HOME"]) / "governance" / "repos.toml"
+    config.write_text(config.read_text().replace(
+        "env_allow =", 'namespace = "lanectl-train-preview"\nenv_allow =',
+    ).replace("echo down >>", "echo down $LANE_NAMESPACE >>"))
+    assert "deployed to lanectl-train-preview" in deploy.deploy_train(log, train_id)
+    assert _of(log, "train.deployed")[-1]["namespace"] == "lanectl-train-preview"
+    config.write_text(config.read_text().replace('namespace = "lanectl-train-preview"\n', ""))
+    assert "needs teardown" in deploy.deploy_train(log, train_id)
+    assert len(_of(log, "train.deployed")) == 1
+    assert "torn down" in deploy.teardown(log, train_id, "manual")
+    assert (out / "down.txt").read_text().strip() == "down lanectl-train-preview"
+    assert _of(log, "train.torn_down")[-1]["namespace"] == "lanectl-train-preview"

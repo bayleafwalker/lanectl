@@ -21,7 +21,7 @@ def expires(seconds=3600):
 @contextmanager
 def owner():
     state = {'calls': [], 'effects': {}, 'tail': None, 'deny': None, 'drop': None, 'user_agents': [],
-             'environment': 'test', 'correlation': None, 'completion': {'authority':'sprintctl','state':'ok',
+             'environment': 'test', 'correlation': None, 'work_list_state': 'ok', 'completion': {'authority':'sprintctl','state':'ok',
              'as_of':'2026-11-10T00:00:00Z','item':{'work_id':123,'status':'active','resolution':None}}, 'lease': {'lease_id': 'lease_test', 'state': 'active',
              'generation': 1, 'expires_at': expires(), 'heartbeat_interval_seconds': 20}}
 
@@ -44,8 +44,11 @@ def owner():
                 return self.respond({'client_protocol': {'minimum': 1, 'maximum': 1},
                     'environment': {'name': state['environment']}})
             assert self.path == '/api/catalog/v1'
-            self.respond({'revision': 'catalog-a', 'operations': [
-                {'name': 'work.' + op + '-v1'} for op in OPS]})
+            operations = [{'name': 'work.' + op + '-v1'} for op in OPS]
+            operations.append({'name': 'lane.stream.read-v1'})
+            operations.append({'name': 'work.public.list-v1', 'execution_semantics': 'read',
+                               'repo_scoped': True, 'result_schema': {'type': 'object'}})
+            self.respond({'revision': 'catalog-a', 'operations': operations})
 
         def do_POST(self):
             state['user_agents'].append(self.headers['User-Agent'])
@@ -58,6 +61,11 @@ def owner():
             assert p['request_id'] == self.headers['X-Request-ID']
             state['calls'].append(p)
             op, args = p['operation'], p['arguments']
+            if state.get('drop_before_effect') == op:
+                state['drop_before_effect'] = None
+                self.connection.shutdown(2)
+                self.connection.close()
+                return
             if state['deny']:
                 return self.respond({'status': 'rejected', 'error': {'code': state['deny'],
                                      'message': 'owner refusal'}}, 403)
@@ -65,11 +73,18 @@ def owner():
             if key in state['effects'] and not op.endswith(('acquire-v1', 'heartbeat-v1', 'tail-v1', 'item-v1')):
                 result = state['effects'][key]
             elif op.endswith('run.register-v1'):
-                result = {'run': {'run_id': 'run_test'}}
+                result = {'run': {'run_id': state.get('run_id', 'run_test')}}
             elif op.endswith(('lease.acquire-v1', 'lease.heartbeat-v1')):
                 result = {'lease': dict(state['lease'])}
+                if op.endswith('lease.acquire-v1') and state.get('took_over'):
+                    result['took_over'] = state['took_over']
             elif op.endswith('public.item-v1'):
                 result = state['completion']
+            elif op == 'work.public.list-v1':
+                result = {'authority': 'sprintctl', 'state': state['work_list_state'], 'items': []}
+            elif op == 'lane.stream.read-v1':
+                result = {'revision': 0, 'head_revision': 0, 'events': [],
+                          'next_after': 0, 'has_more': False}
             elif op.endswith('evidence.tail-v1'):
                 result = {'item': state['tail']}
             elif op.endswith('evidence.append-v1'):
@@ -112,6 +127,59 @@ def coord(url, tmp_path):
 
 def start(c):
     return c.start('release-a1', 123, 'scripted/model', 'sha256:' + 'a' * 64)
+
+
+def test_takeover_receipt_survives_acquire_replays_without_receipt(tmp_path):
+    with owner() as (url, state):
+        state['took_over'] = 'lease_predecessor'
+        assert start(coord(url, tmp_path))['took_over'] == 'lease_predecessor'
+        state['took_over'] = None
+        for _ in range(2):
+            replacement = coord(url, tmp_path)
+            assert start(replacement)['took_over'] == 'lease_predecessor'
+            assert replacement.recorded_binding('release-a1')['took_over'] == 'lease_predecessor'
+        state['lease']['lease_id'] = 'lease_other'
+        assert 'took_over' not in start(coord(url, tmp_path))
+
+
+def test_takeover_requires_exact_predecessor_and_distinct_run(tmp_path):
+    with owner() as (url, state):
+        coordinator = coord(url, tmp_path)
+        original = start(coordinator)
+        state['lease']['lease_id'] = 'lease_replacement'
+        state['took_over'] = original['lease']['lease_id']
+        state['run_id'] = 'run_replacement'
+        coordinator.start('release-a2', 123, 'scripted/model', 'sha256:' + 'a' * 64)
+        restarted = coord(url, tmp_path)
+        restarted.assert_takeover('release-a1', 'release-a2')
+        for invalid in ('release-a2', 'unknown'):
+            with pytest.raises(CoordinationError):
+                restarted.assert_takeover(invalid, 'release-a2')
+
+
+def test_uncertain_predecessor_report_replays_exactly_and_owner_refuses_after_takeover(tmp_path):
+    with owner() as (url, state):
+        coordinator = coord(url, tmp_path)
+        original = start(coordinator)
+        operation = 'work.lease.report-outcome-v1'
+        state['drop_before_effect'] = operation
+        with pytest.raises(CoordinationError):
+            coordinator.report_outcome('release-a1', 'succeeded', 'old result')
+        pending = coordinator.saved_request('release-a1:outcome')
+        assert pending[2] is None
+
+        state['run_id'] = 'run_replacement'
+        state['lease']['lease_id'] = 'lease_replacement'
+        state['took_over'] = original['lease']['lease_id']
+        restarted = coord(url, tmp_path)
+        restarted.start('release-a2', 123, 'scripted/model', 'sha256:' + 'a' * 64)
+        restarted.assert_takeover('release-a1', 'release-a2')
+        state['deny'] = 'lease-superseded'
+        with pytest.raises(CoordinationError, match='lease-superseded'):
+            restarted.report_outcome('release-a1', 'succeeded', 'old result')
+        reports = [call for call in state['calls'] if call['operation'] == operation]
+        assert reports == [pending[1], pending[1]]
+        assert restarted.saved_request('release-a1:outcome')[2] is None
 
 
 def test_full_protocol_and_owner_retains_settlement(tmp_path):
@@ -303,3 +371,121 @@ def test_completion_refuses_unavailable_owner_facts(tmp_path):
         s['completion']['state'] = 'unavailable'
         with pytest.raises(CoordinationError,match='unavailable'):
             c.completion('release-a1')
+
+
+@pytest.mark.parametrize('denial', [None, 'identity-required', 'repo-scope-mismatch'])
+def test_coordinate_requires_scoped_stream_read(tmp_path, monkeypatch, capsys, denial):
+    from lanectl.cli import main
+
+    with owner() as (endpoint, state):
+        governance = tmp_path / 'governance'
+        governance.mkdir()
+        (governance / 'vuoro.toml').write_text(
+            f'[repos.example]\nendpoint = "{endpoint}"\nrepo_id = "repo-a"\n'
+            'expected_environment = "test"\ntoken_env = "TEST_RUNNER_TOKEN"\n'
+        )
+        local_state = tmp_path / 'state'
+        monkeypatch.setenv('LANECTL_HOME', str(tmp_path))
+        monkeypatch.setenv('LANECTL_STATE', str(local_state))
+        monkeypatch.setenv('TEST_RUNNER_TOKEN', 'synthetic-runner')
+        state['deny'] = denial
+
+        assert main(['coordinate', 'example', '--require-stream-read']) == (1 if denial else 0)
+        output = capsys.readouterr().out
+        assert (denial or 'repository-scoped stream read accepted') in output
+        assert [(call['operation'], call['arguments']) for call in state['calls']] == [
+            ('lane.stream.read-v1', {'stream': 'control', 'after': 0, 'limit': 1})
+        ]
+        assert not local_state.exists()
+
+
+@pytest.mark.parametrize("status,reported,denial,expected", [
+    ("pending", 123, None, "Work item 123 is pending"),
+    ("active", 123, None, "is not pending"),
+    ("pending", 124, None, "is not work 123"),
+    ("pending", 123, "item-not-found", "item-not-found"),
+])
+def test_coordinate_work_item_preflight(tmp_path, monkeypatch, capsys,
+                                        status, reported, denial, expected):
+    from lanectl.cli import main
+
+    with owner() as (endpoint, state):
+        governance = tmp_path / "governance"
+        governance.mkdir()
+        (governance / "vuoro.toml").write_text(
+            f'[repos.example]\nendpoint = "{endpoint}"\nrepo_id = "repo-a"\n'
+            'expected_environment = "test"\ntoken_env = "TEST_RUNNER_TOKEN"\n'
+        )
+        local_state = tmp_path / "state"
+        monkeypatch.setenv("LANECTL_HOME", str(tmp_path))
+        monkeypatch.setenv("LANECTL_STATE", str(local_state))
+        monkeypatch.setenv("TEST_RUNNER_TOKEN", "synthetic-runner")
+        state["completion"]["item"].update(status=status, work_id=reported)
+        state["deny"] = denial
+
+        success = status == "pending" and reported == 123 and denial is None
+        assert main(["coordinate", "example", "--work-item", "123"]) == (0 if success else 1)
+        assert expected in capsys.readouterr().out
+        assert [(call["operation"], call["arguments"]) for call in state["calls"]] == [
+            ("work.public.item-v1", {"work_id": 123})
+        ]
+        assert not local_state.exists()
+
+
+@pytest.mark.parametrize('status,denial,expected', [
+    ('ok', None, 'repository-scoped Work read accepted'),
+    ('ok', 'repo-unauthorized', 'repo-unauthorized'),
+    ('unavailable', None, 'owner reports unavailable work state'),
+])
+def test_coordinate_requires_scoped_work_read(tmp_path, monkeypatch, capsys, status, denial, expected):
+    from lanectl.cli import main
+
+    with owner() as (endpoint, state):
+        governance = tmp_path / 'governance'
+        governance.mkdir()
+        (governance / 'vuoro.toml').write_text(
+            f'[repos.example]\nendpoint = "{endpoint}"\nrepo_id = "repo-a"\n'
+            'expected_environment = "test"\ntoken_env = "TEST_RUNNER_TOKEN"\n'
+        )
+        local_state = tmp_path / 'state'
+        monkeypatch.setenv('LANECTL_HOME', str(tmp_path))
+        monkeypatch.setenv('LANECTL_STATE', str(local_state))
+        monkeypatch.setenv('TEST_RUNNER_TOKEN', 'synthetic-runner')
+        state['deny'] = denial
+        state['work_list_state'] = status
+
+        assert main(['coordinate', 'example', '--require-work-read']) == (0 if status == 'ok' and not denial else 1)
+        assert expected in capsys.readouterr().out
+        assert [(call['operation'], call['arguments']) for call in state['calls']] == [
+            ('work.public.list-v1', {})
+        ]
+        assert not local_state.exists()
+
+
+def test_same_holder_replacement_requires_owner_to_confirm_predecessor_ended(tmp_path):
+    with owner() as (url, state):
+        coordinator = coord(url, tmp_path)
+        old = start(coordinator)
+        state["lease"]["lease_id"] = "lease_replacement"
+        state["lease"]["generation"] = 2
+        state["run_id"] = "run_replacement"
+        coordinator.start("release-a2", 123, "scripted/model", "sha256:" + "a" * 64)
+
+        restarted = coord(url, tmp_path)
+        count = len(state["calls"])
+        with pytest.raises(CoordinationError, match="does not match the predecessor"):
+            restarted.assert_takeover("release-a1", "release-a2")
+        assert len(state["calls"]) == count
+        old["lease"]["expires_at"] = "2000-01-01T00:00:00Z"
+        with coordinator._db() as db:
+            db.execute("UPDATE bindings SET binding=? WHERE attempt=?", (json.dumps(old), "release-a1"))
+        for denial in (None, "lease-expired", "lease-not-found"):
+            state["deny"] = denial
+            with pytest.raises(CoordinationError, match="does not match the predecessor"):
+                restarted.assert_takeover("release-a1", "release-a2")
+
+        state["deny"] = "lease-ended"
+        restarted.assert_takeover("release-a1", "release-a2")
+        assert state["calls"][-1]["arguments"] == {
+            "lease_id": old["lease"]["lease_id"], "run_id": old["run_id"]
+        }

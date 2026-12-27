@@ -47,14 +47,73 @@ the operator), and production promotion without an operator Decision.
 | 1. Product contact | 10 to 15 homelab-analytics releases through the real path, including `deploy run` and `land`. The only rung built by hand. | About 20 ruled items in a product task class. | Model precision under 50% sends the class back to interactive (existing rule). |
 | 2. Lanes write releases | A spec lane turns an intent into a `draft = true` release with acceptance tests, written by a model different from the implementer; the planner publishes. Gates: `lint-release`, fails-on-base for the expected reason, and an adversarial pass that asks whether the test can be passed trivially. | Spec-gap fix rate on lane-written releases no worse than the planner's (today 10 of 14 fixes). | Back to planner-written releases for the class. |
 | 3. Plurality | Route a second model at 0.2 to 0.3 now, three or more later (native Codex adapter, Haiku). The learning projection applies weights inside `routing.toml` bounds instead of only suggesting them. | `retry = "different_model"` has fired and changed an outcome. | Weights back to the last reviewed LaneRevision. |
-| 4. Standing system | A devbox timer runs `doctor`, `run --max 3` and `deploy reap` without a session. Planner and integrator usage is attributed to items, so the interactive-cost stop condition has a number. The integrator gets landing authority per class and runs headless within `fix_budget_lines`. | One class landed autonomously for a week with no operator-found regression. | Class removed from `autonomous_classes`. |
-| 5. Join the substrate (plan in the private vuoro-cloud repo, docs/plans/2026-11-10-lanectl-on-vuoro-cloud.md) | lanectl becomes a Vuoro provider: releases carry sprintctl work ids; workers use the claim, heartbeat, evidence and outcome protocol; the event log moves to the served store; dev deploys move to `lane-dev-*` namespaces on appservice (the deferred stage 3 backend). | One release flows claim to outcome through Vuoro. | JSONL log stays authoritative. |
+| 4. Standing system | A devbox timer runs `doctor`, `run --max 3` and `deploy reap` without a session. Planner and integrator usage is attributed to items, so the interactive-cost stop condition has a number. The integrator gets landing authority per class and runs headless within `fix_budget_lines`. | Verify an autonomous landing in ordinary use for one enabled class against the existing class checks and review any operator-found regressions. | Class removed from `autonomous_classes`. |
+| 5. Join the substrate (plan in the private vuoro-cloud repo, docs/plans/2026-11-10-lanectl-on-vuoro-cloud.md) | LANECTL becomes a Vuoro Work client, with shared visibility and a public-lane execution pilot on appservice. [Lane history remains a separate architecture decision](../architecture/lane-history-boundary.md). | Verify one real release from claim to outcome through Vuoro. Reconcile the coordination scenarios against owner evidence and verify a scheduled appservice public-lane run, including `lane-dev-*` deployment and cleanup, replacement-runner recovery, and stale-runner refusal. | Keep JSONL authoritative for lane policy and hold additional writers if the policy scope is unqualified. |
 | 6. Restricted lane off Claude | The local-inference pool becomes a provider for `data_class = "restricted"`, so vuoro-cloud work stops competing with interactive sessions. Until then, add the Anthropic pool to `allocation.toml` before vuoro-cloud runs anything. | A restricted release lands on the local pool. | Restricted work stays interactive. |
 | 7. Closure | Recurring `planner_flags` and `gate_flags` become draft releases against lanectl; the investigate lane proposes maintenance for every repo. | The system files a release from its own flags that the operator publishes unchanged. | Flags stay a report. |
 
 Capstone test: replay the backlog against an empty repository. The 60 ordered releases with
 frozen acceptance tests are a private curriculum; a model that rebuilds lanectl from them is
 qualified, and the specs, not the code, are shown to be the asset.
+
+## Appservice execution for rung 5
+
+The candidate image was qualified on the operator's private cluster in November 2026.
+The detailed records are private: job, node, volume and backup identifiers, security
+settings and revisions. Readers of this page cannot check them. What the probes established:
+
+- **Isolation.** The published `lanectl-appservice-candidate` image runs with pod user
+  namespaces, and Bubblewrap isolates the attempt filesystem. On 2026-11-20 a
+  credential-free job started OpenCode 2.3.0 in Bubblewrap's private PID namespace. A
+  marker on the outer filesystem was hidden from it. This qualifies OpenCode startup on
+  that pod configuration only.
+- **Credentials.** A synthetic Secret key was readable by the gateway process through a
+  read-only mount. This verifies the mount shape used by the gateway credential reader.
+- **Readiness.** The candidate built from LANECTL `e73580c` passed the packaged readiness
+  probe with real OpenCode and Bubblewrap, image-generated configuration and a synthetic
+  loopback gateway. The coordinated `doctor` check needed a user systemd manager in that
+  candidate; the worker profile in PR #45 adds a Bubblewrap readiness probe.
+- **Gateway.** The follow-up candidate from LANECTL `45b41f1` disables the optional
+  OpenCode title agent. Isolated OpenCode returned the expected response through the
+  loopback gateway with exactly one synthetic upstream request. The gateway-enabled image
+  from LANECTL `19c63cc` read a synthetic key and served the fixed route on loopback.
+  Neither probe made a live inference request.
+- **State.** The pilot's persistent volume kept its state when a probe moved between
+  nodes. An off-node backup was restored to a separate volume and its marker verified
+  read-only.
+
+The scheduled coordinator, provider route and end-to-end run require their own evidence.
+Active attempt recovery and stale-owner settlement refusal require a coordinated pilot
+attempt.
+
+The current periodic reaper establishes local process death and an inactive
+systemd unit before closing a claim. A replacement appservice pod has a
+different process namespace and appservice claims carry no systemd unit.
+Validate recovery against the Vuoro owner and the persistent retry journal.
+The current runner gateway permits run resolution but does not expose
+`work.lease.read-v1`. Use a fresh run and acquire key for an interrupted
+attempt. The existing owner acquire operation refuses a live lease and
+atomically supersedes a stale one. Replaying the abandoned acquire key can
+renew the old lease identity, which would leave the predecessor able to
+present it. Keep exact replay for a replacement's own uncertain request.
+Require the new owner binding and its takeover receipt before running work
+or retiring the predecessor's local claim. A local claim timestamp cannot
+establish owner authority.
+
+Use the appservice image and persistent state for the scheduled pilot. Add an
+explicit appservice sandbox profile that hides the coordinator journal,
+credential files and environment from the worker and exposes the attempt
+checkout plus its declared runtime dependencies. Use the owner heartbeat's
+cancellation signal to stop the entire attempt, including descendants. Check
+the sandbox during `doctor` and before coordinated admission. Keep one public
+pilot policy writer with its own provider budget, and keep the workstation
+runner off that policy stream during the pilot.
+
+Qualify with a scheduled public claim and a real accepted outcome. Interrupt
+an attempt, resume from the persistent retry journal on a replacement pod,
+and verify that the stale runner cannot settle. Capture Kubernetes deployment,
+health and cleanup evidence for the train namespace. Exercise these checks on
+demand, including credential invisibility and cancellation on lost lease.
 
 ## This week (order)
 
@@ -353,3 +412,110 @@ Onboarding #2904 R1 exhausted both Pro and Flash attempts; corrected planning di
 The first inline-upload model later timed out after 2,700.2 seconds. Its 685-line source passed all five recorded gates, but independent immutable-source review found stale row cells, lost receipt qualifications, wrong-preview relabeling, catalog reads that fail open and superficial helper tests. It remains rejected. The integrator recorded these original-outcome findings before the remaining normal R1 retry. The second claim started at 12:26 UTC on Go Pro with that bounded feedback, without changing the specification, M700, two-attempt cap or policy. [First-result evidence](../evidence/2026-11-15-product-contact/inline-upload-a1-rejected/REVIEW.md).
 
 An independent local-route prerequisite is now observed: OpenCode 2.2.6 and installed lanectl 0.2.14 completed a real `local/worker-fast` file read/write probe in 27.94 seconds. Four observed relay requests went to the explicit loopback model and returned 200. A held inference lock refused native dispatch with exit 3 and no model request, and the owned lock released. This is operational wiring evidence, not private-product quality, GPU attestation, a routing promotion or the restricted-release landing exit. [Local readiness](../evidence/2026-11-15-local-route-readiness/README.md).
+
+### November 15 inline-upload disposition and next product contact
+
+HLA1587 R1 exhausted both native implementation attempts and is parked. Flash
+timed out at2700.2s with685changed lines; its frozen gates passed but source review
+found original-outcome defects. Pro also timed out at2700.2s and changed942lines,
+exceedingM700 by242. Its diff-policy and fail-on-base gates failed; frozen
+acceptance and Ruff passed. Neither source was adopted, and no attempt budget
+was reset. [Final source and ruling](../evidence/2026-11-15-product-contact/inline-upload-a2-rejected/README.md)
+retain the distinction, unchanged preserved tests and independent bundle proof.
+The same-row inline-upload outcome and all delivery gates remain incomplete.
+
+The next separate original pending item is HLA1590: one card per active domain,
+with a real headline metric, trend and its top attention item, plus a truthful
+empty state. Served reservation507 owned native read-only planning over canonical
+b2d0fe3. This is planning only: no release, implementation or product completion.
+Missing domain/metric/ranking contracts must be resolved from actual reporting
+semantics; freshness-only cards or global attention do not satisfy the outcome.
+Policy PR7 remains a reviewed preparation-only draft; canonical authority remains
+revision1 with empty autonomous classes. No local restricted/hosted/clock exit
+is established.
+
+Native domain-card planning has now completed with actual Opus5.5 exit0 in
+553.063s. The [planning disposition](../evidence/2026-11-15-product-contact/domain-cards-planning/plan.md)
+keeps the full outcome but is not implementation-ready: currency-safe reporting,
+populated homelab history/attention and priority require
+contracts or genuine prerequisites. The native1,450–1,750-line estimate is
+unmeasured and includes no additional homelab contracts; no M700 waiver or
+unsupported-facet substitute was adopted. Reservation507 is released. No release
+or implementation attempt has started for1590.
+
+The operator resolved active membership on November15: loaded capability packs
+that own sources, currently Finance, Utilities and Homelab. No-data active
+domains remain enumerable. The [recorded decision](../evidence/2026-11-15-product-contact/domain-cards-planning/owner-decision-active-domains.json)
+settles membership; currency-safe reports and populated-homelab trend/attention,
+priority consistency and complete-outcome feasibility remain prerequisites.
+
+
+### November 15 existing-rule unit coverage accepted
+
+HLA1597 is accepted by served decision486, reservation508 released. The existing
+automatic core-source collapse rule now has meaningful real-component coverage
+from two new test files,159addedlines underS250, with no product changes.
+[PR86](https://github.com/bayleafwalker/homelab-analytics/pull/86) merged as
+82dbd9477029d6fda7df67edc617f45a1a4ceb59 after full local Make and all four CI
+jobs passed. All55visual checks kept their existing baselines. Ten unit cases
+pass; disabling only auto-collapse causes exactly three semantic failures and
+seven controls pass. Four independent Python wrapper failure probes also reject.
+[Source-bound closeout](../evidence/2026-11-15-product-contact/onboarding-auto-collapse-unit/closeout.json)
+retains actual two native Sonnet implementations, eleven read-only reviews,
+original incomplete findings and local runtime/invocation failures. This is
+existing-rule coverage, with no new lanectl release or ruled product-class count.
+Exhausted Expand2904, upload1587 and attention1593 outcomes remain unadopted.
+
+At15:41UTC, bayleaf's user manager reported no failed units; lanectl-tick.timer
+was active/waiting, and its17:29:52EET tick exited0. The only failed system unit
+was home-manager-bayleaf.service, the existing concurrent activation conflict.
+No broad reset or unrelated restart was performed.
+
+
+### November 15 public optional-image publication qualified
+
+Vuoro #2907 is accepted by served decision 487, with reservation 509 released.
+[PR #326](https://github.com/bayleafwalker/vuoro/pull/326) merged as
+784c0192 after all 14 checks passed, including the new optional-image build,
+PostgreSQL workspace checks and production contract toolchain. The existing
+default publisher remained byte-identical.
+
+The actual [publication run](https://github.com/bayleafwalker/vuoro/actions/runs/43738166657)
+built the explicit Python 3.13 optional composition and exposed separate lane
+aliases only after exact-digest checks passed. Independent registry readback
+then verified both aliases, source/workflow provenance and the pulled image's
+installed closure: Python 3.13.18, lanectl 0.2.12 and the reviewed work, audit,
+knowledge and shared pins. The public index digest is
+`sha256:15f84e1c7456191bf769f8907938f0f38da9875124e4434bdba2694b8141ec82`.
+[Source-bound closeout](../evidence/2026-11-15-public-lane-image-publication/CLOSEOUT.json)
+retains the receipt, readbacks, source reviews and local verification, including
+the earlier unconfigured full-suite failure.
+
+This closes the public artifact-publication prerequisite. It proves no hosted
+deployment, tenant migration, lane persistence/restore or event-authority
+cutover. It adds no ruled product-class result or evidence-clock exit.
+
+
+### November 15 owner recovery tools released
+
+LANECTL2910 is accepted by served decision489. PR8 landed exact source `d64fb00` after actual Ubuntu CI passed all1,217 tests with zero failures, errors or skips and real systemd isolation, timeout and stop preflights. Version0.2.15 is published and installed: two clean offline wheels are byte-identical, all63 runtime files match source, three release asset readbacks match, and isolated/external installed-wheel CLI recovery proofs pass. The first Ubuntu run's two fake-provider shell failures and actual dash red/green correction are retained with unchanged assertions. [Release closeout](../evidence/2026-11-15-stream-recovery/release-v0.2.15/README.md).
+
+This closes the local owner-tool prerequisite. Exact-image service recovery in disposable storage remains the next integration proof; hosted volume recovery, backup custody, gateway flow and authority cutover remain unqualified.
+
+### November 15 overview priority review failure
+
+HLA2908 used both original attempts. A1 timed out after its681-line source passed all five gates. A2 completed with651lines and passed all five gates, all53 frozen acceptance cases, full Make and55 unchanged UI checks. Seven specialist reviews plus actual source execution then exposed a valid-row contract violation: Python orders fullwidth U+FF21 before emoji U+1F600, while the browser helper reverses them. The literal route-size blocker also remains unresolved. Raw briefing coercion failures were reproduced only through the data provider seam; ordinary typed INTEGER publication reachability is not claimed.
+
+The integrator parked A2, served2908 is blocked, and verification reservation510 is released. Both source bundles were independently restored from base-only repositories and retained with original passing checks, review findings and factual counterexamples. [Complete closeout](../evidence/2026-11-15-product-contact/overview-priority-closeout/README.md). No repair, third attempt, gate/spec/budget reset, train or adoption occurred. Canonical integrator revision1 grants no model-error repair authority; PR7 remains an unactivated draft. Original1590/1593 outcomes remain incomplete.
+
+### November 22 hosted claim to outcome
+
+The scheduled Appservice public lane claimed Vuoro Work #1 and produced a
+checked train through the gateway. The train deployed and removed its preview.
+Following a reviewed owner handoff, the scoped publisher verified the broker's
+canonical merge and Vuoro independently returned the Work outcome as accepted.
+The November 21 proof separately covers off-node recovery, replacement-runner
+recovery and stale-runner refusal. See the
+[Appservice runtime record](../evidence/appservice-pilot-runtime.md).
+The cross-project coordination scenarios and lane-history authority retain
+their own verification scope. This run used operator review for the train.

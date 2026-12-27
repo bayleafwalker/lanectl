@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import fcntl
 import json
+import re
 import subprocess
 import socket
 from pathlib import Path
@@ -31,12 +32,29 @@ def _run(cmd, cwd, run):
     return p.stdout.strip()
 
 
-def publish(repo, train_id, sha, *, run=subprocess.run):
+def publish(repo, train_id, sha, *, run=subprocess.run, required_check=None, verify_canonical=True,
+            submit_timeout_s=None):
     """Publish via one stable branch/PR and require its CI before merging.
 
     An ambiguous response is retried by querying the same head branch. Merge
     success is independently proven against canonical main by work.merged.
     """
+    command = getattr(repo, "publication_cmd", None)
+    if command:
+        if (not re.fullmatch(r"train-[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?", train_id)
+                or not re.fullmatch(r"[a-f0-9]{40}", sha)):
+            raise ValueError("publication requires the exact checked train and commit")
+        if runner.git(repo.path, "rev-parse", "--verify", f"refs/heads/train/{train_id}") != sha:
+            raise RuntimeError("publication commit differs from the checked train ref")
+        env = {"LANE_TRAIN_ID": train_id, "LANE_CHECKED_SHA": sha, "LANE_REPOSITORY": repo.name}
+        options = {} if submit_timeout_s is None else {"timeout_s": submit_timeout_s}
+        rc, _ = deploy._run(command, repo.path, env, **options)
+        if rc:
+            raise RuntimeError(f"publication owner command failed (exit {rc})")
+        if not verify_canonical or not work.merged(repo, sha, run, timeout_s=10):
+            return f"{train_id}: awaiting canonical publication"
+        return f"{train_id}: canonical PR merge verified"
+
     remote = runner.git(repo.path, 'config', '--get', 'claude.canonicalRemote', check=False) or 'origin'
     url = runner.git(repo.path, 'remote', 'get-url', remote)
     if 'github.com' not in url:
@@ -70,9 +88,17 @@ def publish(repo, train_id, sha, *, run=subprocess.run):
         pr = rows[0]
     number = str(pr['number'])
     _run(['gh', 'pr', 'checks', number, '-R', slug, '--watch'], repo.path, run)
-    checks = json.loads(_run(['gh', 'pr', 'checks', number, '-R', slug, '--required',
-                              '--json', 'name,bucket,state'], repo.path, run))
-    if not checks or any(c.get('bucket') != 'pass' for c in checks):
+    check_command = ['gh', 'pr', 'checks', number, '-R', slug]
+    if required_check is None:
+        check_command += ['--required', '--json', 'name,bucket,state']
+    else:
+        check_command += ['--json', 'workflow,name,bucket,state']
+    checks = json.loads(_run(check_command, repo.path, run))
+    if required_check is not None:
+        checks = [check for check in checks
+                  if (check.get('workflow'), check.get('name')) == required_check]
+    if not checks or any(c.get('bucket') != 'pass' or
+                         (required_check is not None and c.get('state') != 'SUCCESS') for c in checks):
         raise RuntimeError('required CI checks are absent or have not all passed')
     # --match-head-commit fences a concurrent PR update between checks and merge.
     _run(['gh', 'pr', 'merge', number, '-R', slug, '--merge', '--match-head-commit', sha], repo.path, run)

@@ -60,6 +60,8 @@ class DeploySpec:
     teardown_cmd: str
     ttl_s: int = 3600
     env_allow: tuple[str, ...] = ()     # inherited variables; everything else is stripped
+    prepare_cmd: str | None = None
+    namespace: str | None = None
 
 
 @dataclass(frozen=True)
@@ -80,6 +82,7 @@ class RepoSpec:
     # tracker item closes only once the landed commit is on origin/<main> (operator, 2026-11-10).
     landing: str = "local"
     train_isolation: str = "namespace"
+    publication_cmd: str | None = None
 
 
 _GATE_JOB_NAME = re.compile(r"[a-z0-9][a-z0-9-]*")     # gate names are also event keys
@@ -92,8 +95,8 @@ def _landing(repo: str, value) -> str:
 
 
 def _train_isolation(repo: str, value) -> str:
-    if value not in ("namespace", "environment", "systemd"):
-        raise ContractError(f'{repo}: train_isolation must be "namespace", "systemd" or "environment"')
+    if value not in ("namespace", "environment", "systemd", "appservice"):
+        raise ContractError(f'{repo}: train_isolation must be "namespace", "systemd", "environment" or "appservice"')
     return value
 
 
@@ -140,18 +143,28 @@ def _deploy(repo: str, raw) -> DeploySpec:
         if entry.startswith("LANE_"):
             raise ContractError(
                 f"{repo}: deploy env_allow {entry!r} is reserved for lanectl (LANE_ prefix)")
+    namespace = raw.get("namespace")
+    if "namespace" in raw and (not isinstance(namespace, str)
+                              or not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", namespace)):
+        raise ContractError(f"{repo}: deploy namespace must be a Kubernetes namespace name")
     return DeploySpec(
         cmd=_required_str(repo, "deploy", "cmd", raw),
         health_cmd=_required_str(repo, "deploy", "health_cmd", raw),
         teardown_cmd=_required_str(repo, "deploy", "teardown_cmd", raw),
         ttl_s=_positive_int(repo, "deploy", "ttl_s", raw.get("ttl_s", 3600)),
         env_allow=tuple(env_allow),
+        namespace=namespace,
+        prepare_cmd=_required_str(repo, "deploy", "prepare_cmd", raw) if "prepare_cmd" in raw else None,
     )
 
 
 def load_lane(name: str, root: Path | None = None) -> LaneRevision:
     path = (root or home()) / "governance" / "lanes" / f"{name}.toml"
     raw = tomllib.loads(path.read_text())
+    return lane_from_raw(raw, _digest(path), str(path))
+
+
+def lane_from_raw(raw: dict, digest: str, source: str = "lane") -> LaneRevision:
     try:
         return LaneRevision(
             lane=raw["lane"], revision=int(raw["revision"]),
@@ -170,19 +183,45 @@ def load_lane(name: str, root: Path | None = None) -> LaneRevision:
             effects=dict(raw.get("effects", {})),
             sandbox=dict(raw.get("sandbox", {})),
             allow_restricted=bool(raw["eligibility"].get("allow_restricted", False)),
-            digest=_digest(path),
+            digest=digest,
+            delivery_policy=raw["routing"].get("delivery_policy", "legacy"),
         )
     except KeyError as exc:
-        raise ContractError(f"{path}: missing {exc}") from exc
+        raise ContractError(f"{source}: missing {exc}") from exc
 
 
 def load_repos(root: Path | None = None) -> dict[str, RepoSpec]:
     raw = tomllib.loads(((root or home()) / "governance" / "repos.toml").read_text())
+    repos = raw["repos"]
+    profile = os.environ.get("LANECTL_APPSERVICE_DEPLOY_PROFILE")
+    if profile:
+        deployments = tomllib.loads(Path(profile).read_text())
+        for name, deploy in deployments.items():
+            repo = repos.get(name)
+            if repo is None or repo.get("train_isolation") != "appservice":
+                raise ContractError(f"{name}: deployment profile requires an existing appservice repo")
+            if "deploy" in repo:
+                raise ContractError(f"{name}: deploy is already declared in repos.toml")
+            if not isinstance(deploy, dict):
+                raise ContractError(f"{name}: deployment profile must be a table")
+            if "publication_cmd" in deploy:
+                if "publication_cmd" in repo:
+                    raise ContractError(f"{name}: publication_cmd is already declared in repos.toml")
+                repo["publication_cmd"] = deploy.pop("publication_cmd")
+                repo["landing"] = "pr"
+            repo["deploy"] = deploy
     out = {}
-    for name, r in raw["repos"].items():
+    for name, r in repos.items():
         floor = r.get("data_class_floor", "public")
         if floor not in DATA_CLASSES:
             raise ContractError(f"{name}: data_class_floor must be one of {DATA_CLASSES}")
+        isolation = _train_isolation(name, r.get("train_isolation", "namespace"))
+        landing = _landing(name, r.get("landing", "local"))
+        publication = None
+        if "publication_cmd" in r:
+            if isolation != "appservice" or landing != "pr":
+                raise ContractError(f"{name}: publication_cmd requires Appservice PR landing")
+            publication = _required_str(name, "publication", "publication_cmd", r)
         out[name] = RepoSpec(name=name, path=Path(r["path"]), main=r.get("main", "main"),
                              test_cmd=r["test_cmd"], check_cmd=r["check_cmd"],
                              worktree_root=Path(r["worktree_root"]),
@@ -192,8 +231,7 @@ def load_repos(root: Path | None = None) -> dict[str, RepoSpec]:
                              routing={k: float(v) for k, v in r.get("routing", {}).items()},
                              gate_jobs=_gate_jobs(name, r.get("gate_jobs", ())),
                              deploy=_deploy(name, r["deploy"]) if "deploy" in r else None,
-                             landing=_landing(name, r.get("landing", "local")),
-                             train_isolation=_train_isolation(name, r.get("train_isolation", "namespace")))
+                             landing=landing, train_isolation=isolation, publication_cmd=publication)
     return out
 
 

@@ -91,3 +91,65 @@ def test_served_integration_without_host_is_not_unrestricted(monkeypatch):
     monkeypatch.setattr(integrator,'_authority',lambda:AUTH)
     monkeypatch.setattr(integrator,'_cycle',lambda *a: (_ for _ in ()).throw(AssertionError('effects without host pin')))
     assert 'designated' in integrator.cycle(log)[0]
+
+
+def test_protected_publication_hook_never_substitutes_for_canonical_ancestry(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    sha = "a" * 40
+    repo = SimpleNamespace(path=tmp_path, name="lanectl", publication_cmd="/protected/submit")
+    calls = []
+    monkeypatch.setattr(integrator.runner, "git", lambda *args: sha)
+
+    def submit(cmd, cwd, env):
+        calls.append((cmd, cwd, env))
+        return 0, "publisher accepted request"
+
+    monkeypatch.setattr(integrator.deploy, "_run", submit)
+    monkeypatch.setattr(integrator.work, "merged", lambda *args, timeout_s: timeout_s != 10)
+    assert "awaiting canonical" in integrator.publish(repo, "train-proof", sha)
+    assert calls == [("/protected/submit", tmp_path, {
+        "LANE_TRAIN_ID": "train-proof", "LANE_CHECKED_SHA": sha, "LANE_REPOSITORY": "lanectl",
+    })]
+    monkeypatch.setattr(integrator.work, "merged", lambda *args, timeout_s: timeout_s == 10)
+    assert "merge verified" in integrator.publish(repo, "train-proof", sha)
+    import pytest
+
+    with pytest.raises(RuntimeError, match="differs from the checked"):
+        integrator.publish(repo, "train-proof", "b" * 40)
+    assert len(calls) == 2
+
+
+def test_scoped_publication_requires_the_exact_workflow_job(tmp_path, monkeypatch):
+    import json
+    from types import SimpleNamespace
+
+    import pytest
+
+    sha = "b" * 40
+    repo = SimpleNamespace(path=tmp_path, main="main")
+    monkeypatch.setattr(runner, "git", lambda _, *args, **kwargs:
+                        "origin" if args[0] == "config" else "https://github.com/bayleafwalker/lanectl.git")
+    monkeypatch.setattr(integrator.work, "merged", lambda *args: True)
+
+    def publish(checks):
+        calls = []
+
+        def run(command, **kwargs):
+            calls.append(command)
+            output = ""
+            if command[2] == "list":
+                output = json.dumps([{"number": 1, "state": "OPEN", "headRefOid": sha}])
+            elif command[-2:] == ["--json", "workflow,name,bucket,state"]:
+                output = json.dumps(checks)
+            return SimpleNamespace(returncode=0, stdout=output, stderr="")
+
+        result = integrator.publish(repo, "train-proof", sha, run=run, required_check=("ci", "tests"))
+        assert calls[-1][-2:] == ["--match-head-commit", sha]
+        return result
+
+    passed = {"workflow": "ci", "name": "tests", "bucket": "pass", "state": "SUCCESS"}
+    for check in (passed | {"workflow": "other"}, passed | {"state": "SKIPPED"}):
+        with pytest.raises(RuntimeError, match="required CI checks"):
+            publish([check])
+    assert "merge verified" in publish([passed])

@@ -33,6 +33,10 @@ def _digest(value):
 class CoordinationError(RuntimeError):
     """A refused or uncertain operation. Never interpret this as permission."""
 
+    def __init__(self, message, *, code=None):
+        super().__init__(message)
+        self.code = code
+
 
 class _NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
@@ -82,7 +86,7 @@ class VuoroClient:
                 code = json.loads(exc.read(8192)).get('error', {}).get('code', 'http-error')
             except (ValueError, AttributeError):
                 code = 'http-error'
-            raise CoordinationError(f'owner refused: {code} (HTTP {exc.code})') from None
+            raise CoordinationError(f'owner refused: {code} (HTTP {exc.code})', code=code) from None
         except (URLError, OSError, ValueError) as exc:
             raise CoordinationError('owner response unavailable or invalid; operation remains uncertain') from exc
 
@@ -131,7 +135,7 @@ class VuoroClient:
                 raise CoordinationError('owner response correlation mismatch')
         if not isinstance(response, dict) or response.get('status') != 'accepted':
             code = response.get('error', {}).get('code', 'invalid-response') if isinstance(response, dict) else 'invalid-response'
-            raise CoordinationError(f'owner refused: {code}')
+            raise CoordinationError(f'owner refused: {code}', code=code)
         if not isinstance(response.get('result'), dict):
             raise CoordinationError('invalid owner result')
         return response['result']
@@ -207,6 +211,46 @@ class Coordinator:
         """
         return self._saved(key)
 
+    def assert_takeover(self, predecessor, replacement):
+        """Match an owner receipt to two distinct attempts for the same item."""
+        previous = self._binding(predecessor)
+        current = self._binding(replacement)
+        self._check_lease(current['lease'])
+        old_lease = previous['lease']
+        new_lease = current['lease']
+        mismatch = 'owner takeover does not match the predecessor attempt'
+        if (predecessor == replacement
+                or previous['item_id'] != current['item_id']
+                or previous['run_id'] == current['run_id']
+                or old_lease['lease_id'] == new_lease['lease_id']):
+            raise CoordinationError(mismatch)
+        took_over = current.get('took_over')
+        if took_over == old_lease['lease_id']:
+            return
+
+        # A replacement using the same runner grant ends its previous lease
+        # without a takeover receipt. Confirm the old lease is ended at the
+        # owner, using the same grant that confirmed the replacement.
+        old_generation = old_lease.get('generation')
+        new_generation = new_lease.get('generation')
+        if (took_over is not None or type(old_generation) is not int
+                or type(new_generation) is not int or new_generation != old_generation + 1):
+            raise CoordinationError(mismatch)
+        try:
+            old_expiry = datetime.fromisoformat(old_lease['expires_at'].replace('Z', '+00:00'))
+            if old_expiry > datetime.now(timezone.utc):
+                raise CoordinationError(mismatch)
+        except (KeyError, TypeError, ValueError, AttributeError) as error:
+            raise CoordinationError(mismatch) from error
+        args = {'lease_id': old_lease['lease_id'], 'run_id': previous['run_id']}
+        try:
+            self.client.invoke(self.client.envelope('work.lease.heartbeat-v1', args, None))
+        except CoordinationError as error:
+            if error.code == 'lease-ended':
+                return
+            raise CoordinationError(mismatch) from error
+        raise CoordinationError(mismatch)
+
     def saved_metadata(self, attempt_id):
         """Optional intent metadata saved with the run registration request."""
         saved = self._saved(attempt_id + ':run')
@@ -239,9 +283,22 @@ class Coordinator:
                     'skill_digests': []}, 'idempotency_key': prefix + '-run'}
         run = self._call(attempt_id + ':run', 'work.run.register-v1', intent, run_args)['run']['run_id']
         args = {'item_id': item_id, 'run_id': run, 'idempotency_key': prefix + '-claim'}
-        lease = self._call(attempt_id + ':claim', 'work.lease.acquire-v1', intent, args, revalidate=True)['lease']
+        claim_key = attempt_id + ':claim'
+        previous = self._saved(claim_key)
+        result = self._call(claim_key, 'work.lease.acquire-v1', intent, args, revalidate=True)
+        lease = result['lease']
         self._check_lease(lease)
         binding = {'run_id': run, 'lease': lease, 'item_id': item_id}
+        receipt = result.get('took_over')
+        if not receipt and previous is not None and previous[2] is not None:
+            earlier = previous[2]
+            if earlier['lease']['lease_id'] == lease['lease_id']:
+                receipt = earlier.get('took_over')
+        recorded = self.recorded_binding(attempt_id)
+        if not receipt and recorded is not None and recorded['lease']['lease_id'] == lease['lease_id']:
+            receipt = recorded.get('took_over')
+        if receipt:
+            binding['took_over'] = receipt
         self._put(attempt_id, identity, binding)
         self._lost.pop(attempt_id, None)
         return binding
@@ -391,8 +448,16 @@ def configured(repo_name, *, root=None, journal_path=None):
     expected_environment and exactly one of token_env or credential_name.
     Missing configuration disables coordination.
     """
-    from .config import home
+    client = _configured_client(repo_name, root=root)
+    if client is None:
+        return None
     from .events import state_dir
+    safe = hashlib.sha256(repo_name.encode()).hexdigest()[:20]
+    return Coordinator(client, journal_path or state_dir() / ('coordination-' + safe + '.sqlite'))
+
+
+def _configured_client(repo_name, *, root=None):
+    from .config import home
     config = Path(root or home()) / 'governance' / 'vuoro.toml'
     if not config.exists():
         return None
@@ -422,26 +487,56 @@ def configured(repo_name, *, root=None, journal_path=None):
         if not token or any(char.isspace() for char in token):
             raise CoordinationError('systemd runner credential invalid')
         return token
-    client = VuoroClient(raw['endpoint'], raw['repo_id'], resolve_token,
-                         expected_environment=raw['expected_environment'])
-    safe = hashlib.sha256(repo_name.encode()).hexdigest()[:20]
-    return Coordinator(client, journal_path or state_dir() / ('coordination-' + safe + '.sqlite'))
+    return VuoroClient(raw['endpoint'], raw['repo_id'], resolve_token,
+                       expected_environment=raw['expected_environment'])
 
 
 def register(sub):
     parser = sub.add_parser('coordinate', help='inspect the configured Vuoro coordination owner')
     parser.add_argument('repo', help='repository name from governance/vuoro.toml')
+    checks = parser.add_mutually_exclusive_group()
+    checks.add_argument('--require-work-read', action='store_true',
+                        help='require an authorized repository-scoped Work read')
+    checks.add_argument('--require-stream-read', action='store_true',
+                        help='require an authorized read of the repository control stream')
+    checks.add_argument('--work-item', type=int, metavar='ID',
+                        help='require a matching pending Work item at the configured owner')
     return {'coordinate': _cmd}
 
 
 def _cmd(args, log):
-    coordinator = configured(args.repo)
-    if coordinator is None:
-        print(f'{args.repo}: Vuoro coordination is not configured')
-        return 1
     try:
-        catalog = coordinator.client.discover()
-        print(f'{args.repo}: Vuoro catalog {catalog["revision"]}; journal {coordinator.path}')
+        if args.work_item is not None and args.work_item <= 0:
+            raise CoordinationError('Work item ID must be positive')
+        if args.require_work_read or args.require_stream_read or args.work_item is not None:
+            client = _configured_client(args.repo)
+        else:
+            coordinator = configured(args.repo)
+            client = coordinator.client if coordinator is not None else None
+        if client is None:
+            raise CoordinationError('Vuoro coordination is not configured')
+        if args.require_work_read:
+            from .lifecycle import ready_work
+            work = ready_work(client)
+            if work["state"] != "observed":
+                raise CoordinationError(work["reason"])
+            print(f'{args.repo}: Vuoro catalog {work["revision"]}; repository-scoped Work read accepted')
+            return 0
+        catalog = client.discover()
+        if args.require_stream_read:
+            client.invoke(client.envelope('lane.stream.read-v1',
+                                          {'stream': 'control', 'after': 0, 'limit': 1}, None))
+            detail = 'repository-scoped stream read accepted'
+        elif args.work_item is not None:
+            from .claim_preview import ITEM, _item
+            result = client.invoke(client.envelope(ITEM, {'work_id': args.work_item}, None))
+            _, reasons = _item(result, args.work_item)
+            if reasons:
+                raise CoordinationError('; '.join(reasons))
+            detail = f'Work item {args.work_item} is pending'
+        else:
+            detail = f'journal {coordinator.path}'
+        print(f'{args.repo}: Vuoro catalog {catalog["revision"]}; {detail}')
         return 0
     except CoordinationError as exc:
         print(f'{args.repo}: {exc}')

@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
+from . import sandbox
 from .capacity import AllocationPolicy, parse_ts, project
 from .config import RepoSpec, WorkRelease, home, load_lane, load_release, load_repos
 from .deploy import list_deploys
@@ -38,12 +39,49 @@ class Finding:
     level: str
     check: str
     detail: str
+    fix: str = ""        # exact command that clears the finding, when there is one
+    subject: str = ""    # the release or attempt id the finding is about
 
     def line(self) -> str:
-        return f"{self.level:5} {self.check}: {self.detail}"
+        return f"{self.level:5} {self.check}: {self.detail}" + (f"  fix: {self.fix}" if self.fix else "")
 
     def as_dict(self) -> dict:
-        return {"level": self.level, "check": self.check, "detail": self.detail}
+        return {"level": self.level, "check": self.check, "detail": self.detail,
+                **({"fix": self.fix} if self.fix else {})}
+
+
+#: What one collapsed finding says about a whole kind, with the command that clears all of it.
+_KINDS = {
+    "base-drift": ("release base_sha differs from the repo's main", "lanectl backlog rebase --pending"),
+    "stale-attempts": ("claimed attempt past its timeout", "lanectl reap"),
+}
+
+
+def collapse(findings: list["Finding"]) -> list["Finding"]:
+    """Fold repeated WARN/ERROR findings of one kind into one line with a count and the fix."""
+    groups: dict[tuple[str, str], list[Finding]] = {}
+    for f in findings:
+        # Only known kinds, or findings that name a subject, are repeats of one thing;
+        # anything else keeps its own detail.
+        foldable = f.level != OK and (f.check in _KINDS or f.subject)
+        groups.setdefault((f.level, f.check) if foldable else (f.level, f"{f.check}\0{f.detail}"), []).append(f)
+    out: list[Finding] = []
+    for (level, _), group in groups.items():
+        if level == OK or len(group) == 1:
+            out += group
+            continue
+        check = group[0].check
+        what, fix = _KINDS.get(check, (group[0].detail, group[0].fix))
+        names = [f.subject for f in group if f.subject]
+        shown = ", ".join(names[:2]) + (f", +{len(names) - 2} more" if len(names) > 2 else "")
+        out.append(Finding(level, check, f"{len(group)} x {what}" + (f" ({shown})" if shown else ""),
+                           fix or group[0].fix))
+    return out
+
+
+def summary(findings: list["Finding"]) -> str:
+    n = {level: sum(1 for f in findings if f.level == level) for level in (OK, WARN, ERROR)}
+    return f"{n[OK]} ok, {n[WARN]} warn, {n[ERROR]} error"
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -116,9 +154,11 @@ def check_train_isolation(root: Path, repos: dict[str, RepoSpec]) -> list[Findin
         coordinated = tomllib.loads(path.read_text()).get('repos', {})
     except (OSError, ValueError):
         return [Finding(ERROR, 'train-isolation', 'cannot read coordination configuration')]
+    if not isinstance(coordinated, dict):
+        return [Finding(ERROR, 'train-isolation', 'coordination repos must be a table')]
     if not coordinated:
         return []
-    unfenced = {name for name, repo in repos.items() if repo.train_isolation not in ('namespace', 'systemd')}
+    unfenced = {name for name, repo in repos.items() if repo.train_isolation == 'environment'}
     findings = []
     unsafe = sorted(unfenced.intersection(coordinated))
     if unsafe:
@@ -127,7 +167,35 @@ def check_train_isolation(root: Path, repos: dict[str, RepoSpec]) -> list[Findin
     if unfenced:
         findings.append(Finding(WARN, 'train-isolation',
             'environment-only trains can read same-user credential files: ' + ', '.join(sorted(unfenced))))
+    active = repos.keys() & coordinated.keys()
+    if any(repos[name].train_isolation in ('namespace', 'systemd') for name in active):
+        findings.append(check_worker_manager())
+    if any(repos[name].train_isolation == 'appservice' for name in active):
+        findings.append(check_appservice_worker())
     return findings
+
+
+def check_appservice_worker() -> Finding:
+    try:
+        sandbox.probe_appservice()
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        return Finding(ERROR, "appservice-worker", f"appservice isolation probe failed ({type(exc).__name__})")
+    return Finding(OK, "appservice-worker", "Bubblewrap isolates OpenCode and the fixed model gateway is live")
+
+
+def check_worker_manager() -> Finding:
+    """Check the user manager needed by the coordinated worker launcher."""
+    systemctl = shutil.which("systemctl")
+    if not systemctl or not shutil.which("systemd-run"):
+        return Finding(ERROR, "worker-manager", "coordinated workers require systemctl and systemd-run on PATH")
+    try:
+        probe = subprocess.run([systemctl, "--user", "show", "--property=Version", "--value"],
+                               capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        probe = None
+    if probe is None or probe.returncode or not probe.stdout.strip():
+        return Finding(ERROR, "worker-manager", "coordinated workers require a reachable user systemd manager")
+    return Finding(OK, "worker-manager", "user systemd manager reachable")
 
 
 def check_train_service(repos: dict[str, RepoSpec]) -> list[Finding]:
@@ -195,7 +263,8 @@ def check_attempts(views: dict[str, ItemView], now: datetime) -> list[Finding]:
         findings.append(Finding(
             WARN, "stale-attempts",
             f"{item_id}: attempt {attempt_id} claimed {age_s:.0f}s ago "
-            f"(timeout {timeout_s}s); run lanectl reap"))
+            f"(timeout {timeout_s}s); run lanectl reap",
+            fix="lanectl reap", subject=item_id))
     return findings
 
 
@@ -231,7 +300,8 @@ def check_base_drift(releases: list[WorkRelease], repos: dict[str, RepoSpec],
         findings.append(Finding(
             WARN, "base-drift",
             f"{rel.id}: base_sha {rel.base_sha[:12]} differs from {repo.name} "
-            f"{repo.main} {current[:12]}; rebase the release onto main"))
+            f"{repo.main} {current[:12]}; rebase the release onto main",
+            fix=f"lanectl backlog rebase {rel.id}", subject=rel.id))
     return findings
 
 
@@ -325,6 +395,8 @@ def _cmd(args, log: EventLog) -> int:
     if args.json:
         print(json.dumps([f.as_dict() for f in findings], indent=1))
     else:
-        for finding in findings:
+        for finding in collapse(findings):
             print(finding.line())
+        worst = ERROR if any(f.level == ERROR for f in findings) else WARN if any(f.level == WARN for f in findings) else OK
+        print(Finding(worst, "summary", summary(findings)).line())
     return 1 if any(f.level == ERROR for f in findings) else 0
