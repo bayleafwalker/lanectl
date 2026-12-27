@@ -124,7 +124,7 @@ def _fix_warnings(repo, train, events, authority):
     # only at land, so relying solely on recorded fixes would miss new ones.
     per_attempt = {}
     total = 0
-    for row in runner.git(repo.path, 'log', '--format=%H %s', f"{train['base_sha']}..train/{train['train_id']}").splitlines():
+    for row in runner.git(repo.path, 'log', '--format=%H %s', f"{repair.repairs_since(repo, events, train)}..train/{train['train_id']}").splitlines():
         commit, subject = row.split(' ', 1)
         if not subject.startswith('fix(') or '): [' not in subject:
             continue

@@ -1366,7 +1366,7 @@ def land(log: EventLog, train_id: str) -> str:
     recorded_fixes = {(e["data"]["attempt_id"], e["data"]["commit"])
                       for e in events if e["type"] == "integrator.fix"
                       and e["data"].get("train_id") == train_id}
-    for line in git(repo.path, "log", "--format=%H %s", f"{d['base_sha']}..{tip}").splitlines():
+    for line in git(repo.path, "log", "--format=%H %s", f"{repair.repairs_since(repo, events, d)}..{tip}").splitlines():
         sha, subj = line.split(" ", 1)
         if subj.startswith("fix(") and "): [" in subj:
             aid = subj[4:subj.index(")")]

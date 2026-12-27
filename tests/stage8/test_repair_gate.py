@@ -57,12 +57,16 @@ def train(estate, request):
     release('repair-proof', 'from calc import sub\n\ndef test_sub():\n    assert sub(5, 3) == 2\n')
 
     def worker(*, worktree, **kw):
+        if getattr(request, 'param', None) == 'worker-commit':    # titled like a repair
+            (Path(worktree) / 'src' / 'own.py').write_text('X = 1\n')
+            git(worktree, 'add', 'src/own.py')
+            git(worktree, 'commit', '-qm', 'fix(calc): [bug] own work')
         (Path(worktree) / 'src' / 'calc.py').write_text(
             'def add(a, b):\n    return a + b\n\ndef sub(a, b):\n    return a - b\n')
         return AdapterResult('done', 0, 'ok', None)
 
     assert 'candidate' in runner.execute(runner.admit('implement', log), log, adapter_fn=worker)
-    if getattr(request, 'param', False):     # a commit on the lane branch after its gates
+    if getattr(request, 'param', None) is True:     # a commit on the lane branch after its gates
         wt = repo.parent / 'after-gates'
         git(repo, 'worktree', 'add', '-qf', str(wt), 'lane/repair-proof-a1')
         (wt / 'notes.txt').write_text('x\n')
@@ -297,3 +301,18 @@ def test_skip_marker_cannot_hide_from_the_worker_gate_either(tmp_path, content):
     git(tmp_path, 'commit', '-qm', 'work')
     change, = diffpolicy.collect(tmp_path, 'HEAD^', 'HEAD')
     assert any('pytest.skip(' in line for line in change.added_lines)
+
+
+@pytest.mark.parametrize('train', ['worker-commit'], indirect=True)
+def test_a_workers_own_commit_is_not_counted_as_a_repair(train):
+    assert train.land().startswith('landed')
+    assert not [e for e in train.log.read() if e['type'] == 'integrator.fix']
+
+
+def test_redefinition_behind_a_carriage_return_is_refused(train):
+    release = Path(__import__('os').environ['LANECTL_HOME']) / 'backlog' / 'repair-proof' / 'release.toml'
+    release.write_text(release.read_text().replace('data_class = "public"\n', 'data_class = "public"\nallow_test_edits = true\n'))
+    path = train.wt / 'tests' / 'test_calc.py'
+    path.write_bytes(path.read_bytes() + b'\rdef test_add():\r    pass\r')
+    train.commit()
+    train.assert_refused('test-redefined: tests/test_calc.py')

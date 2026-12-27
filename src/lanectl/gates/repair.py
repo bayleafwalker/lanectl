@@ -39,8 +39,8 @@ def _gated_work(repo, base: str, heads: list[str]) -> str:
 
 
 def _redefines_a_test(repo, old: str, new: str, path: str) -> bool:
-    before, after = ([a or b for a, b in _TEST_NAME.findall(diffpolicy.git_raw(repo, "cat-file", "blob", f"{ref}:{path}"))]
-                     for ref in (old, new))
+    before, after = ([a or b for a, b in _TEST_NAME.findall(
+        diffpolicy.git_raw(repo, "cat-file", "blob", f"{ref}:{path}").replace("\r", "\n"))] for ref in (old, new))
     return any(after.count(name) > max(1, before.count(name)) for name in set(after))
 
 
@@ -85,6 +85,18 @@ def _violations(repo, old: str, new: str, rules: list, acceptance: set, gated: s
 def _gated_heads(events: list[dict]) -> dict[str, str]:
     return {e["data"]["attempt_id"]: e["data"]["head_sha"] for e in events
             if e.get("type") == "attempt.finished" and (e.get("data") or {}).get("head_sha")}
+
+
+def repairs_since(repo, events: list[dict], train: dict) -> str:
+    """Where the train's repairs start: commits reachable from here are the gated work.
+
+    Falls back to the train's base when the gated heads are unknown (``check`` refuses that).
+    """
+    heads = _gated_heads(events)
+    attempts = train.get("attempts") or []
+    if not attempts or any(a not in heads for a in attempts):
+        return train["base_sha"]
+    return _gated_work(repo.path, train["base_sha"], [heads[a] for a in attempts])
 
 
 def unlabelled(repo, events: list[dict], train: dict, tip: str) -> list[str]:
