@@ -21,6 +21,7 @@ lanectl candidates && lanectl train <repo> && lanectl land <train_id>
 lanectl deploy run <train_id>          # repos with [deploy]: dev deploy + health before land
 lanectl deploy list | reap             # live dev deploys; tear down expired/landed/superseded
 lanectl lanes | report | view --html out.html   # caps, precision and cost, management page
+lanectl allowance [--read-codex]       # subscription use and resets as the providers report them
 lanectl tui --repo R                   # read-only Ready/Active/Verification TUI (? keys, --plain for a table)
 lanectl focus <id> [--role integrator]  # attribute this Claude session's usage to a release
 lanectl tick                           # doctor + deploy reap + run (contrib/systemd timer)
@@ -42,6 +43,12 @@ without `--yes` so unattended callers and existing scripts keep working; `claim-
 Per-repo gate jobs (`[[repos.<r>.gate_jobs]]`) run in the attempt sandbox after acceptance;
 dev deploys (`[repos.<r>.deploy]`) run on passed trains with a stripped environment. See
 [stage 3 plan](docs/plans/2026-11-10-stage3-gate-jobs-and-train-deploys.md).
+
+Reported allowance: `statusline-headroom-tee` copies the Claude Code status line JSON from
+stdin to stdout and stores its `rate_limits` on the way (`input=$(statusline-headroom-tee)`;
+always silent, always exit 0). Codex is asked once per `lanectl allowance --read-codex`.
+Several subscriptions on one machine need `$LANECTL_ALLOWANCE_ACCOUNT` set to a plain label
+in each. Readings are shown beside the ledger estimate; no admission decision uses them.
 
 State: `$LANECTL_STATE` (default `~/.local/state/lanectl/events.jsonl`).
 Governance and backlog: `$LANECTL_HOME` (a checkout of this repo's main).

@@ -64,6 +64,7 @@ GROUPS = (
                  ("report", "precision, cost and stop conditions"),
                  ("lanes", "lane routing, limits and cap usage"),
                  ("capacity", "capacity headroom and burnable allocation"),
+                 ("allowance", "subscription allowance as providers report it"),
                  ("accounting", "lifecycle accounting and unknown costs"),
                  ("lifecycle", "joined owner and local lifecycle rows"),
                  ("verify", "lifecycle evidence bundles"),

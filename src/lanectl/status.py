@@ -10,7 +10,7 @@ import os
 from collections import Counter
 from datetime import datetime, timezone
 
-from . import doctor, render, runner
+from . import allowance_cli, doctor, render, runner
 from .config import home, load_lane, load_releases, load_repos
 from .events import project_items
 from .ready import readiness
@@ -21,7 +21,7 @@ SCHEMA = "lanectl.status/v1"
 #: Item states where a lane cannot take the item right now even though the release is ready.
 IN_FLIGHT_STATES = frozenset({"claimed", "implemented", "gated", "candidate", "in-train", "parked"})
 _RUNNING = ("claimed", "implemented", "gated")
-_CAPS = {"needs": 5, "blocked": 3, "warnings": 3, "flight": 3}   # rows per section before "… N more"
+_CAPS = {"needs": 5, "blocked": 3, "warnings": 3, "flight": 3, "allowance": 3}   # rows per section before "… N more"
 MAX_LINES = 24   # the default view fits one terminal screen; sections shrink to fit, --all lifts it
 _NEEDS = ("in-train", "candidate", "parked")   # item states waiting on a person, most urgent first
 
@@ -77,6 +77,7 @@ def build(log, now: datetime | None = None) -> dict:
            "landed": {"count": counts["landed"], "ids": [r["id"] for r in rows if r["state"] == "LANDED"]},
            "warnings": warnings, "in_flight": running,
            "lanes": [{"lane": l["lane"], "caps": l["caps"]} for l in _lanes(events)],
+           "allowance": allowance_cli.build(events, now),
            "metrics": runner.metrics(events)}
     doc["next"] = _next(doc)
     return doc
@@ -156,6 +157,8 @@ def _lines(doc: dict, caps: dict, show_all: bool) -> list[str]:
     for r in cap("flight", doc["in_flight"]):
         out.append(f"  {r['state']:<12} {r['id']}  {r['age']}")
     out += _more(len(cap("flight", doc["in_flight"])), len(doc["in_flight"]))
+    out += allowance_cli.status_lines(doc.get("allowance", []), datetime.now(timezone.utc),
+                                      None if show_all else caps["allowance"])
     if show_all:
         out += ["", f"LANDED ({doc['landed']['count']})", *(f"  {i}" for i in doc["landed"]["ids"])]
     elif doc["landed"]["count"]:
