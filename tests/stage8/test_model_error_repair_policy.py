@@ -58,11 +58,16 @@ def train(estate, monkeypatch):
     return log, built
 
 
+def git(worktree, *args):
+    subprocess.run(['git', '-C', str(worktree), '-c', 'user.name=t', '-c', 'user.email=t@t', *args],
+                   check=True, capture_output=True)
+
+
 def repair(built, cls, body):
     wt = Path(built['worktree'])
     (wt / 'src' / 'repair.py').write_text(body)
-    for args in (('add', 'src/repair.py'), ('commit', '-m', f'fix(repair-proof-a1): [{cls}] repair')):
-        subprocess.run(['git', '-C', str(wt), *args], check=True, capture_output=True)
+    git(wt, 'add', 'src/repair.py')
+    git(wt, 'commit', '-m', f'fix(repair-proof-a1): [{cls}] repair')
 
 
 def state(log):
@@ -90,9 +95,8 @@ def test_repair_that_fails_the_repo_check_does_not_land(train):
     log, built = train
     repair(built, 'model-error', 'pass\n')
     (Path(built['worktree']) / 'tests' / 'test_broken.py').write_text('def test_broken():\n    assert False\n')
-    subprocess.run(['git', '-C', built['worktree'], 'add', 'tests/test_broken.py'], check=True)
-    subprocess.run(['git', '-C', built['worktree'], 'commit', '--amend', '--no-edit'],
-                   check=True, capture_output=True)
+    git(built['worktree'], 'add', 'tests/test_broken.py')
+    git(built['worktree'], 'commit', '--amend', '--no-edit')
     assert 'FAILED' in runner.recheck_train(log, built['train_id'])
     integrator.cycle(log)
     assert state(log) != 'landed'
