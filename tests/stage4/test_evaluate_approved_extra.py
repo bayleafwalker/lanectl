@@ -5,7 +5,7 @@ from lanectl import runner
 from lanectl.landing import plan_landing
 from tests.seed.test_end_to_end import SUB_TEST, estate, scripted  # estate is a pytest fixture
 
-AUTH = {"revision": 1, "autonomous_classes": [],
+AUTH = {"revision": 1, "autonomous_classes": [], "fix_budget_lines": 30,
         "allowed_fix_classes": ["spec-gap", "gate-gap"]}
 
 

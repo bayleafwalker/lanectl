@@ -25,7 +25,7 @@ from . import (adapters, capacity, decisions, delivery_policy, deploy, evaluator
 from .config import RepoSpec, load_lane, load_releases, load_repos, match
 from .contracts import LaneRevision, WorkRelease
 from .events import EventLog, ItemView, project_items, state_dir
-from .gates import decision, diffpolicy, failonbase
+from .gates import decision, diffpolicy, failonbase, repair
 from .ready import eligible_models, readiness
 
 BOT = ["-c", "user.name=lanectl", "-c", "user.email=lanectl@localhost"]
@@ -1306,6 +1306,11 @@ def _reviewed_landing(log, train, attempt, release):
                  and event["data"].get("work_request") == request), None)
 
 
+def repair_refusal(train_id: str, violations: list[str]) -> str:
+    return (f"{train_id}: repair refused, nothing landed: {'; '.join(violations)}. "
+            "Reject the attempt back to a worker, or leave the change to the user.")
+
+
 @_serialized_landing
 def land(log: EventLog, train_id: str) -> str:
     """Judgment-plane action: fast-forward main to the train. Integrator fix commits
@@ -1343,6 +1348,9 @@ def land(log: EventLog, train_id: str) -> str:
                 return f"{train_id}: failed recheck; not landing"
         d = dict(d, checked_sha=tip)
         log.append("train.built", d)
+    refused = repair.check(repo, events, d, tip)
+    if refused:
+        return repair_refusal(train_id, refused)
     requires_deploy = repo.deploy is not None
     deployed = deploy.live(events).get(train_id)
     if requires_deploy:

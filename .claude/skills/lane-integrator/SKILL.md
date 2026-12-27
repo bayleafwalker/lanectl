@@ -52,7 +52,7 @@ lanectl plan-landing <train_id> --record # shadow plan first; always --record
 and runs the repo check. `plan-landing` prints one action per attempt
 (`land`/`hold`/`reject`); never land against a plan you have not read.
 
-## 4. Integrator fixes (limited)
+## 4. Integrator fixes (bounded)
 
 Fix only on the train worktree, one commit per attempt and per cause, never
 folded into the worker's commit:
@@ -63,14 +63,14 @@ git commit -m "fix(<attempt_id>): [<fix_class>] <what> and why>"
 lanectl recheck <train_id>               # records the passing check for the exact updated tip
 ```
 
-`governance/integrator.toml` (revision 2) lists those three classes with no
-line-count limit; that approves no particular change. A repair fixes the recorded
-cause only. It stays inside the release's scope, never touches protected paths
-or acceptance tests, never deletes tests or adds skip markers, and is never binary
-or unlabelled. Keep the `model-error` attribution and the actual attempt count.
-Only the class is checked by code, and only headless, so read the full diff of
-every repair commit yourself. If a repair would break a rule, `lanectl reject`
-instead (no extra attempt for an exhausted outcome). Then run every delivery gate.
+`governance/integrator.toml`: `allowed_fix_classes`; `fix_budget_lines` (30,
+added + deleted, cumulative) except for `unlimited_fix_classes` (`model-error`).
+Code checks class and cap only headless: check them yourself before `land`.
+`land` refuses a repair outside the release scope, on protected or acceptance
+files, with test edits, skip markers, dependencies, symlinks or binaries. Never
+get around it: `lanectl reject`, or leave it to the user. lanectl 0.4.0 and older
+do not refuse, so make no `model-error` repair with them. Keep the attribution
+and attempt count; read every repair diff; then run every delivery gate.
 
 ## 5. Land or reject the train
 

@@ -1,110 +1,71 @@
-"""The standing repair permission: listed classes of any size, every other limit kept."""
+"""The standing repair permission: model-error joins the classes, and alone has no line cap."""
 from pathlib import Path
 import subprocess
 import tomllib
+from types import SimpleNamespace
 
-import pytest
-
-from lanectl import integrator, landing, runner
-from lanectl.adapters import AdapterResult
-from lanectl.events import project_items
+from lanectl import integrator, landing
+from lanectl.config import RepoSpec
 
 ROOT = Path(__file__).resolve().parents[2]
-LARGE = 'def large_repair():\n    return [\n' + ''.join(f'        {n},\n' for n in range(200)) + '    ]\n'
+AUTHORITY = ROOT / 'governance/integrator.toml'
 
 
 def authority():
-    return tomllib.loads((ROOT / 'governance/integrator.toml').read_text())
+    return tomllib.loads(AUTHORITY.read_text())
 
 
-def test_authority_lists_three_classes_no_line_count_and_no_autonomy():
+def fix(cls):
+    return {'type': 'integrator.fix', 'data': {'attempt_id': 'aa-a1', 'commit': 'f' * 40, 'fix_class': cls}}
+
+
+def test_authority_lifts_the_cap_for_model_error_only_and_opens_no_autonomy():
     policy = authority()
     assert policy['revision'] == 2
     assert policy['allowed_fix_classes'] == ['spec-gap', 'gate-gap', 'model-error']
+    assert policy['unlimited_fix_classes'] == ['model-error']
+    assert policy['fix_budget_lines'] == 30
     assert policy['autonomous_classes'] == []
-    assert set(policy) == {'revision', 'autonomous_classes', 'allowed_fix_classes'}
-    assert set(landing.load_authority(ROOT / 'governance/integrator.toml')) == set(policy)
+    assert landing.load_authority(AUTHORITY)['unlimited_fix_classes'] == ['model-error']
 
 
-def test_the_skill_keeps_what_a_repair_may_never_touch():
-    text = ' '.join((ROOT / '.claude/skills/lane-integrator/SKILL.md').read_text().split())
-    for rule in ("It stays inside the release's scope",
-                 'never touches protected paths', 'or acceptance tests',
-                 'never deletes tests or adds skip markers', 'is never binary or unlabelled',
-                 'read the full diff of every repair commit yourself'):
-        assert rule in text, rule
+def test_recorded_fixes_are_capped_except_model_error():
+    for cls in ('spec-gap', 'gate-gap'):
+        assert landing.fix_budget([fix(cls)], authority(), {'f' * 40: 30}) == []
+        assert landing.fix_budget([fix(cls)], authority(), {'f' * 40: 31})
+    assert landing.fix_budget([fix('model-error')], authority(), {'f' * 40: 5000}) == []
+    assert landing.fix_budget([fix('unlisted')], authority(), {'f' * 40: 1})
 
 
-@pytest.fixture
-def train(estate, monkeypatch):
-    """A passing, unlanded train of one glue attempt, under the real authority opened for glue."""
-    _, release, log = estate
-    release('repair-proof', 'from calc import sub\n\ndef test_sub():\n    assert sub(5, 3) == 2\n')
-
-    def worker(*, worktree, **kw):
-        wt = Path(worktree)
-        (wt / 'src' / 'calc.py').write_text(
-            'def add(a, b):\n    return a + b\n\ndef sub(a, b):\n    return a - b\n')
-        return AdapterResult('done', 0, 'ok', None)
-
-    assert 'candidate' in runner.execute(runner.admit('implement', log), log, adapter_fn=worker)
-    monkeypatch.setattr(integrator, '_authority', lambda: dict(authority(), autonomous_classes=['glue']))
-    monkeypatch.setattr(integrator, '_accepted', lambda *a: True)
-    runner.build_train(log, 'target', ['repair-proof-a1'])
-    built = [e['data'] for e in log.read() if e['type'] == 'train.built'][-1]
-    assert built['passed'], built
-    # Only this train is under test; without this the cycle would also build another.
-    monkeypatch.setattr(runner, 'candidates', lambda *a, **k: [])
-    return log, built
+def test_an_unlimited_class_that_is_not_allowed_is_still_refused():
+    policy = dict(authority(), allowed_fix_classes=['spec-gap'])
+    assert landing.fix_budget([fix('model-error')], policy, {'f' * 40: 1})
 
 
-def git(worktree, *args):
-    subprocess.run(['git', '-C', str(worktree), '-c', 'user.name=t', '-c', 'user.email=t@t', *args],
-                   check=True, capture_output=True)
+def warnings(tmp_path, *fixes):
+    """Headless warnings for a train branch holding these (class, lines) repair commits."""
+    root = tmp_path / 'repo'
+    root.mkdir()
+
+    def git(*args):
+        return subprocess.run(['git', '-C', str(root), '-c', 'user.name=t', '-c', 'user.email=t@t', *args],
+                              check=True, capture_output=True, text=True).stdout.strip()
+
+    git('init', '-qb', 'main')
+    git('commit', '-qm', 'base', '--allow-empty')
+    base = git('rev-parse', 'HEAD')
+    git('checkout', '-qb', 'train/tt')
+    for index, (cls, lines) in enumerate(fixes):
+        (root / f'fix{index}').write_text('line\n' * lines)
+        git('add', f'fix{index}')
+        git('commit', '-qm', f'fix(aa-a1): [{cls}] {index}')
+    repo = SimpleNamespace(path=root)
+    return integrator._fix_warnings(repo, {'train_id': 'tt', 'base_sha': base}, [], authority())
 
 
-def repair(built, cls, body):
-    wt = Path(built['worktree'])
-    (wt / 'src' / 'repair.py').write_text(body)
-    git(wt, 'add', 'src/repair.py')
-    git(wt, 'commit', '-m', f'fix(repair-proof-a1): [{cls}] repair')
+def test_large_model_error_repair_neither_trips_nor_spends_the_cap(tmp_path):
+    assert warnings(tmp_path, ('model-error', 500), ('spec-gap', 30)) == []
 
 
-def state(log):
-    return project_items(log.read())['repair-proof'].state
-
-
-def test_large_model_error_repair_lands_once_rechecked(train):
-    log, built = train
-    repair(built, 'model-error', LARGE)
-    assert 'PASSED' in runner.recheck_train(log, built['train_id'])
-    assert any(line.startswith('landed') for line in integrator.cycle(log))
-    assert state(log) == 'landed'
-    fixes = [e['data']['fix_class'] for e in log.read() if e['type'] == 'integrator.fix']
-    assert fixes == ['model-error']          # still counted against the model
-
-
-def test_repair_without_a_recheck_does_not_land(train):
-    log, built = train
-    repair(built, 'model-error', LARGE)
-    assert any('checked tip changed' in line for line in integrator.cycle(log))
-    assert state(log) != 'landed'
-
-
-def test_repair_that_fails_the_repo_check_does_not_land(train):
-    log, built = train
-    repair(built, 'model-error', 'pass\n')
-    (Path(built['worktree']) / 'tests' / 'test_broken.py').write_text('def test_broken():\n    assert False\n')
-    git(built['worktree'], 'add', 'tests/test_broken.py')
-    git(built['worktree'], 'commit', '--amend', '--no-edit')
-    assert 'FAILED' in runner.recheck_train(log, built['train_id'])
-    integrator.cycle(log)
-    assert state(log) != 'landed'
-
-
-def test_unlisted_class_is_held_whatever_its_size(train):
-    log, built = train
-    repair(built, 'unlisted', 'pass\n')
-    assert 'PASSED' in runner.recheck_train(log, built['train_id'])
-    assert f"{built['train_id']}: fix class held" in integrator.cycle(log)
-    assert state(log) != 'landed'
+def test_spec_and_gate_gap_still_share_the_cap_around_a_model_error_repair(tmp_path):
+    assert warnings(tmp_path, ('spec-gap', 16), ('model-error', 500), ('gate-gap', 15))

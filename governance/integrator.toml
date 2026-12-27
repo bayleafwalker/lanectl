@@ -4,10 +4,14 @@ revision = 2
 # Task classes whose landing the shadow integrator may plan as "land" on an
 # evaluator accept. Empty = every plan is advisory; promotion is the operator's call.
 autonomous_classes = []
+# Repair cap: added + deleted lines, cumulative per attempt and train, for every
+# class except those in unlimited_fix_classes.
+fix_budget_lines = 30
+# No line cap for a model-error repair (operator, 2026-12-27). spec-gap and
+# gate-gap keep the cap.
+unlimited_fix_classes = ["model-error"]
 # Fix classes the integrator may apply itself; anything else goes back to a lane.
-# The headless integrator enforces the class; interactive land does not, so the
-# coordinator verifies it. There is no line-count limit on a repair (operator,
-# 2026-12-27). A repair stays inside the release's scope and off protected paths
-# and acceptance tests: the integrator skill requires it, no code checks it.
+# Classes and the cap are enforced by the headless integrator only. What a repair
+# may touch is refused by `lanectl land` itself (src/lanectl/gates/repair.py).
 # autonomous_classes is separate and stays empty.
 allowed_fix_classes = ["spec-gap", "gate-gap", "model-error"]

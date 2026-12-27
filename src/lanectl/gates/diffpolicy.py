@@ -23,7 +23,7 @@ class FileChange:
 
 
 def _git(repo: Path, *args: str) -> str:
-    return subprocess.run(["git", "-C", str(repo), *args], check=True,
+    return subprocess.run(["git", "-C", str(repo), "-c", "core.quotepath=false", *args], check=True,
                           capture_output=True, text=True).stdout
 
 

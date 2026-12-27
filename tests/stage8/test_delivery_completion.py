@@ -138,13 +138,14 @@ def test_completed_deploy_landing_replays_after_teardown(estate,tmp_path):
 def test_fixed_train_needs_fresh_recheck(estate):
     repo,release,log=estate
     release('fix-proof','def test_ok():\n    assert True\n')
-    base=_head(repo);_train(log,repo,'fix-proof',base)
+    base=_head(repo);attempt=_train(log,repo,'fix-proof',base)
+    log.append('attempt.finished',{'attempt_id':attempt,'outcome':'done','exit_code':0,'head_sha':base},item_id='fix-proof')
     train=[e['data'] for e in log.read() if e['type']=='train.built'][-1]
     log.append('train.built',dict(train,checked_sha=base))
     checkout=Path(train['worktree'])
     subprocess.run(['git','-C',str(repo),'worktree','add',str(checkout),'train/tt'],check=True,capture_output=True)
-    (checkout/'notes.md').write_text('bounded fix\n')
-    subprocess.run(['git','-C',str(checkout),'add','notes.md'],check=True)
+    (checkout/'src'/'notes.md').write_text('bounded fix\n')
+    subprocess.run(['git','-C',str(checkout),'add','src/notes.md'],check=True)
     subprocess.run(['git','-C',str(checkout),'-c','user.name=test','-c','user.email=test@example.invalid','commit','-m','fix(fix-proof-a1): [spec-gap] note'],check=True,capture_output=True)
     assert 'changed' in runner.land(log,'tt')
     assert 'PASSED' in runner.recheck_train(log,'tt')

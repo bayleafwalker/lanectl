@@ -6,7 +6,10 @@ compares recorded advice with the landings that followed.  The shadow never
 lands anything; ``lanectl land`` remains the operator's judgment call.
 
 Authority lives in the planner-owned ``governance/integrator.toml``:
-``allowed_fix_classes`` says which fix classes the integrator may apply itself.
+``allowed_fix_classes`` says which fix classes the integrator may apply itself,
+and ``fix_budget_lines`` bounds how large such a fix may be before the attempt
+should be requeued instead, except for ``unlimited_fix_classes``.  What a fix may
+touch is decided by ``gates/repair.py``.
 """
 from __future__ import annotations
 
@@ -20,7 +23,7 @@ DEFAULT_AUTHORITY = "governance/integrator.toml"
 
 
 def load_authority(path: str | Path | None = None) -> dict:
-    """Read the integrator authority (revision, autonomous classes, fix classes).
+    """Read the integrator authority (revision, autonomous classes, fix budget).
 
     ``path`` may name the file directly; otherwise it is
     ``<LANECTL_HOME>/governance/integrator.toml``.
@@ -30,7 +33,9 @@ def load_authority(path: str | Path | None = None) -> dict:
     result = {
         "revision": int(raw.get("revision", 0)),
         "autonomous_classes": list(raw.get("autonomous_classes", ())),
+        "fix_budget_lines": int(raw.get("fix_budget_lines", 0)),
         "allowed_fix_classes": list(raw.get("allowed_fix_classes", ())),
+        "unlimited_fix_classes": list(raw.get("unlimited_fix_classes", ())),
     }
     if "integrator_host" in raw:
         if not isinstance(raw["integrator_host"], str) or not raw["integrator_host"]:
@@ -162,9 +167,11 @@ def report_section():
     return "landing_shadow", plan_match, _fmt_plan_match
 
 
-def fix_class_warnings(events: list[dict], authority: dict) -> list[str]:
-    """Warn about integrator fixes whose class the authority does not list."""
+def fix_budget(events: list[dict], authority: dict, fix_lines: dict) -> list[str]:
+    """Warn about integrator fixes outside the authority's class or size budget."""
     allowed = set(authority.get("allowed_fix_classes") or ())
+    budget = authority.get("fix_budget_lines")
+    unlimited = set(authority.get("unlimited_fix_classes") or ())
     warnings = []
     for ev in events:
         if not isinstance(ev, dict) or ev.get("type") != "integrator.fix":
@@ -175,6 +182,15 @@ def fix_class_warnings(events: list[dict], authority: dict) -> list[str]:
             warnings.append(
                 f"{aid}: fix {commit} class {cls!r} is not allowed "
                 f"(allowed: {', '.join(sorted(allowed)) or 'none'})")
+            continue
+        if cls in unlimited:
+            continue
+        lines = (fix_lines or {}).get(commit)
+        if (isinstance(lines, (int, float)) and not isinstance(lines, bool)
+                and budget is not None and lines > budget):
+            warnings.append(
+                f"{aid}: fix {commit} touches {lines} lines, over the "
+                f"{budget}-line budget")
     return warnings
 
 
