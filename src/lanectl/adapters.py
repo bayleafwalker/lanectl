@@ -21,6 +21,9 @@ class AdapterResult:
     final_tail: str
     escalation_reason: str | None
     usage: dict | None = None   # raw provider usage when the adapter can see it
+    provider_error: str | None = None   # the provider's own error text, never the model's answer
+    error_type: str | None = None       # its structured type, when the CLI gives one
+    retry_after_ms: float | None = None
 
 
 def worker_for(model: str) -> str:

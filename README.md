@@ -22,6 +22,7 @@ lanectl deploy run <train_id>          # repos with [deploy]: dev deploy + healt
 lanectl deploy list | reap             # live dev deploys; tear down expired/landed/superseded
 lanectl lanes | report | view --html out.html   # caps, precision and cost, management page
 lanectl allowance [--read-codex]       # subscription use and resets as the providers report them
+lanectl resume [allow|cancel|run]      # work stopped by a usage limit: what waits, until when, why
 lanectl tui --repo R                   # read-only Ready/Active/Verification TUI (? keys, --plain for a table)
 lanectl focus <id> [--role integrator]  # attribute this Claude session's usage to a release
 lanectl tick                           # doctor + deploy reap + run (contrib/systemd timer)
@@ -49,6 +50,59 @@ stdin to stdout and stores its `rate_limits` on the way (`input=$(statusline-hea
 always silent, always exit 0). Codex is asked once per `lanectl allowance --read-codex`.
 Several subscriptions on one machine need `$LANECTL_ALLOWANCE_ACCOUNT` set to a plain label
 in each. Readings are shown beside the ledger estimate; no admission decision uses them.
+
+### After a usage limit
+
+An attempt that a subscription limit stops is parked as waiting. With permission it continues
+by itself after the reset, on the next `lanectl tick` (or `lanectl resume run`):
+
+```sh
+lanectl tick --resume-after-limit      # what this run claims may continue once (also on `run`)
+lanectl resume allow <release>...      # or give one release one automatic start
+lanectl resume                         # what waits, since when, until when, why; what is allowed
+lanectl resume cancel <release>...     # or --all: withdraw permission, in every state
+```
+
+"Continue" is a new attempt from the same base commit, linked to the stopped one; files the
+stopped attempt wrote stay on its `lane/` branch. One permission is one start, and a release
+gets at most 2 automatic starts in 5 hours and 6 in 7 days. Over all releases there are at
+most 4 in 5 hours (`resume_starts_per_5h` in `governance/integrator.toml`). Only `resume allow`
+typed on a terminal clears a release's limit; lanectl cannot tell who is typing, so any program
+that runs it on a terminal counts as a person. When in doubt it does not start, and `lanectl resume` says why:
+
+- **What counts as a limit:** Claude Code's error result, or OpenCode's `error` event
+  (`provider.go-limit`, else its wording). Codex is not covered. Anything else is an ordinary
+  failure.
+- **Same work:** the release, its acceptance files, the lane and the repository settings must be
+  as they were, also under the same revision number.
+- **See it beforehand:** `lanectl resume check` says, without any limit having happened, whether
+  a resume could start from this shell now (sign-ins per repository, `main`, the lane's sandbox,
+  the cap), and all the reasons if not. It fetches and writes nothing, and says how old its view
+  of the remotes is; a question only the OpenCode Console can answer shows as `?` unless you add
+  `--ask`. It exits 1 if anything is in the way or unknown.
+- **Not already done:** before a start, the release's acceptance tests run on the current main
+  (local and remote) in the lane's sandbox and time limit. If they pass, a commit since the base
+  names the release, or they cannot be run, you are asked instead. If they fail it starts, from
+  the release's base like any new attempt.
+- **Same sign-in:** a Claude subscription account or OpenCode Go key, identified by a digest.
+  For Claude, any `ANTHROPIC_*` or `CLAUDE_*` variable outside a short documented list (in the
+  environment or a settings `env` block), an API key or key helper, anything inside a
+  `.config/anthropic` folder, or managed settings with `env`, a key helper or sign-in settings stop the start. For OpenCode,
+  an API key, config variable or own provider settings do. An active OpenCode Console account
+  (`opencode`) is allowed only if OpenCode says the Console's configuration leaves `opencode-go`
+  alone: when it names it, `opencode-go/` models are billed through that account. lanectl starts
+  a private `opencode serve` for the question, at most once per tick and not while its log is
+  locked; no answer means no start. SIGTERM ends that server, and what a killed lanectl left is
+  cleared at the next start. Names are shown, never values.
+  Claude settings that only choose a model, a limit, a timeout or the display are allowed; their
+  values must be the same at the start as at the stop.
+  So run the timer from a plain environment, not from inside a Claude Code session. lanectl
+  cannot see what a provider bills on its own side (extra usage, "use balance").
+- Without a reset time in the message, OpenCode Go's window length plus 10 minutes is tried
+  once; otherwise it waits for an `allowance` reading and goes to you after 8 days.
+
+Permissions and cancellations are in `resume.jsonl` beside the event log. The log gets no new
+event types, so lanectl 0.4.0 still reads it (and ignores all of this).
 
 State: `$LANECTL_STATE` (default `~/.local/state/lanectl/events.jsonl`).
 Governance and backlog: `$LANECTL_HOME` (a checkout of this repo's main).

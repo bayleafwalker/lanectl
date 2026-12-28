@@ -10,9 +10,9 @@ import os
 from collections import Counter
 from datetime import datetime, timezone
 
-from . import allowance_cli, doctor, render, runner
+from . import allowance_cli, doctor, render, resume, runner
 from .config import home, load_lane, load_releases, load_repos
-from .events import project_items
+from .events import EventLog, project_items
 from .ready import readiness
 from .render import clip, sym
 from .vocab import SYMBOLS, classify
@@ -64,7 +64,11 @@ def build(log, now: datetime | None = None) -> dict:
     now = now or datetime.now(timezone.utc)
     events = log.read()
     rows = release_rows(events)
-    needs = [{**r, "state": state} for state in _NEEDS for r in rows if r["state"].lower() == state]
+    rows_waiting = resume.entries(log, events, now.timestamp()) if isinstance(log, EventLog) else []
+    waiting = [r for r in rows_waiting if r["state"] in (resume.WAITING, resume.DUE)]
+    ids = {r["release"] for r in waiting}      # these carry on by themselves: not the person's turn
+    needs = [{**r, "state": state} for state in _NEEDS for r in rows
+             if r["state"].lower() == state and r["id"] not in ids]
     blocked = [{"id": r["id"], "reasons": r["reasons"], "fix": _unblock(r["id"])}
                for r in rows if r["state"] == "BLOCKED"]
     warnings = [{"level": f.level.lower(), "check": f.check, "detail": f.detail, "fix": f.fix}
@@ -78,6 +82,7 @@ def build(log, now: datetime | None = None) -> dict:
            "warnings": warnings, "in_flight": running,
            "lanes": [{"lane": l["lane"], "caps": l["caps"]} for l in _lanes(events)],
            "allowance": allowance_cli.build(events, now),
+           "waiting": waiting,
            "metrics": runner.metrics(events)}
     doc["next"] = _next(doc)
     return doc
@@ -157,6 +162,8 @@ def _lines(doc: dict, caps: dict, show_all: bool) -> list[str]:
     for r in cap("flight", doc["in_flight"]):
         out.append(f"  {r['state']:<12} {r['id']}  {r['age']}")
     out += _more(len(cap("flight", doc["in_flight"])), len(doc["in_flight"]))
+    if doc.get("waiting"):
+        out.append(f"waiting for a usage limit to reset: {len(doc['waiting'])} (lanectl resume)")
     out += allowance_cli.status_lines(doc.get("allowance", []), datetime.now(timezone.utc),
                                       None if show_all else caps["allowance"])
     if show_all:

@@ -87,6 +87,31 @@ def parse_stream(text: str) -> tuple[str, dict]:
     return final_text, usage
 
 
+def stream_error(text: str) -> dict:
+    """The last ``error`` event as AdapterResult fields: what the provider or CLI said,
+    not the model."""
+    found: dict = {}
+    for raw in (text or "").splitlines():
+        try:
+            event = json.loads(raw)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(event, dict) or event.get("type") != "error":
+            continue
+        error = event.get("error")
+        if isinstance(error, str):
+            error = {"message": error}
+        if not isinstance(error, dict):
+            continue
+        data = error.get("data") if isinstance(error.get("data"), dict) else {}
+        merged = {**data, **{k: v for k, v in error.items() if k != "data"}}
+        message, kind, wait = (merged.get(k) for k in ("message", "type", "retryAfterMs"))
+        found = {"provider_error": message.strip()[:2000] if isinstance(message, str) else None,
+                 "error_type": kind[:100] if isinstance(kind, str) else None,
+                 "retry_after_ms": wait if isinstance(wait, (int, float)) else None}
+    return found
+
+
 def _utcnow() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -222,6 +247,7 @@ def _record_result(output, exit_code, started, model, status_file, *, interrupte
 
     output = output or ""
     final_text, usage = parse_stream(output)
+    error = stream_error(output)
     if interrupted:
         outcome, reason = "failed", None
     else:
@@ -242,4 +268,5 @@ def _record_result(output, exit_code, started, model, status_file, *, interrupte
         "started": started, "ended": ended, "final_message_tail": tail,
         "escalation_reason": reason,
     })
-    return AdapterResult(outcome, exit_code, tail, reason, usage)
+    return AdapterResult(outcome, exit_code, tail, reason, usage,
+                         **(error if outcome == "failed" and not interrupted else {}))

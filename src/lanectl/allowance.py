@@ -1,8 +1,8 @@
 """Subscription allowance as the provider reports it: record, store and status-line helper.
 
-One record per provider, account, limit and window, whatever the source. A reading is only
-evidence for a person: nothing in admission, capacity or burn imports this module, and a
-reported percentage is never added to the ledger estimate (``lanectl allowance`` shows both).
+One record per provider, account, limit and window, whatever the source. A reading is
+evidence, not authority: nothing in admission, capacity or burn imports this module (only
+``resume`` reads it, to time the restart of work a limit stopped), and a reported percentage is never added to the ledger estimate (``lanectl allowance`` shows both).
 
 ``tee_main`` runs on every status line update, so module-level imports stay minimal and the
 event log is never opened. Its contract: stdin reaches stdout unchanged first, then the reading
@@ -234,7 +234,7 @@ def state(rec: dict, now: float, max_age: float = FRESH_S) -> str:
 
 
 def can_start(records: list[dict], now: float) -> tuple[str, float | None]:
-    """When one account's own limits allow work: ``(answer, time)``. Advice for a person only.
+    """When one account's own limits allow work: ``(answer, time)``. Advice, never admission.
 
     ``now``; ``after`` the latest reset of the full windows; ``person`` for a reached spending
     limit, which waiting does not clear; ``unknown`` otherwise.

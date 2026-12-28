@@ -169,8 +169,11 @@ def parse_result(stdout: str) -> AdapterResult:
 
     usage = _usage(obj.get("usage"), obj.get("total_cost_usd"), obj.get("num_turns"))
     exit_code = 1 if outcome == "failed" else 0
-    return _result(outcome, exit_code, text[-TAIL_LIMIT:],
-                   reason if escalated else None, usage)
+    result = _result(outcome, exit_code, text[-TAIL_LIMIT:],
+                     reason if escalated else None, usage)
+    if obj.get("is_error"):   # then "result" is the CLI's error message, not the model's answer
+        result.provider_error = text[:TAIL_LIMIT] or None
+    return result
 
 
 def _write_status(path: Path, record: dict) -> None:
@@ -302,6 +305,7 @@ def run_claude(*, model: str, worktree: Path, prompt: str, status_file: Path,
         else:
             result = _result(parsed.outcome, exit_code, tail,
                              parsed.escalation_reason, parsed.usage)
+        result.provider_error = parsed.provider_error
 
     _write_status(status_file, _record(
         result.outcome, result.exit_code, result.final_tail,
