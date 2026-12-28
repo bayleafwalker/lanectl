@@ -23,7 +23,7 @@ from pathlib import Path
 
 from . import sandbox
 from .capacity import AllocationPolicy, parse_ts, project
-from .config import RepoSpec, WorkRelease, home, load_lane, load_release, load_repos
+from .config import RepoSpec, WorkRelease, home, load_lane, load_release, load_repos, release_dirs
 from .deploy import list_deploys
 from .events import EventLog, ItemView, project_items
 from .runner import git
@@ -104,11 +104,11 @@ def check_releases(root: Path) -> tuple[list[WorkRelease], list[Finding]]:
     """Load every ``backlog/<dir>/release.toml`` on its own so one bad file shows."""
     releases: list[WorkRelease] = []
     findings: list[Finding] = []
-    for path in sorted((root / "backlog").glob("*/release.toml")):
+    for folder in release_dirs(root):
         try:
-            releases.append(load_release(path.parent))
+            releases.append(load_release(folder))
         except Exception as exc:   # a broken release must not hide the others
-            findings.append(Finding(ERROR, "releases", f"{path.parent.name}: {exc}"))
+            findings.append(Finding(ERROR, "releases", f"{folder.name}: {exc}"))
     loaded, failed = len(releases), len(findings)
     suffix = f", {failed} failed" if failed else ""
     findings.append(Finding(OK, "releases", f"{loaded} release(s) loaded{suffix}"))

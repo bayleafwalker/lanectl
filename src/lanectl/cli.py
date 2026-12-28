@@ -370,8 +370,8 @@ def _dispatch(a, handlers) -> int:
             print(f"{c['repo']:14} {c['attempt_id']:40} {c['branch']}  {c['title']}")
         if rows:
             events = log.read()
-            train = next((t for c in rows if (t := runner.passed_train(events, c["attempt_id"]))), None)
-            step = f"land {train}" if train else f"train {rows[0]['repo']}"
+            step = next((s for c in rows if (s := runner.landing_step(events, c["attempt_id"]))),
+                        f"train {rows[0]['repo']}")
             print(f"{len(rows)} candidate(s)\nnext: lanectl {step}")
         else:
             print("No candidates.\nnext: lanectl status")
@@ -389,7 +389,7 @@ def _dispatch(a, handlers) -> int:
         plan = f"land train {a.train_id}: fast-forward {tb['repo']} main with attempts {tb['attempts']}"
         if a.publish:
             plan += "; publish through canonical CI and report the Work outcome"
-        if a.dry_run and (refused := runner.landing_refusal(log.read(), tb)):
+        if a.dry_run and (refused := runner.landing_refusal(log.read(), tb, owner=a.resume_owner)):
             print(f"{render.sym(render.FAILED)} {refused}\nnext: lanectl status")
             return 5
         return _effect(a, f"Land train {a.train_id} on main", plan,

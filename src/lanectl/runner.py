@@ -1093,7 +1093,7 @@ def candidates(log: EventLog, repo_name: str | None = None) -> list[dict]:
     rels = {r.id: r for r in load_releases()}
     out = []
     for v in items.values():
-        if v.state not in ("candidate", "in-train") or v.item_id not in rels:
+        if v.state not in ("candidate", "in-train") or v.item_id not in rels or rels[v.item_id].draft:
             continue
         if repo_name and rels[v.item_id].repo != repo_name:
             continue
@@ -1240,11 +1240,8 @@ def _land_with_owner(land_checked, log, train_id, *, publish=False):
     attempt, = train["attempts"]
     claim = next((event for event in reversed(events)
                   if event["type"] == "item.claimed" and event["data"]["attempt_id"] == attempt), None)
-    release = next((rel for rel in load_releases()
-                    if claim and rel.id == claim["item_id"] and rel.repo == train["repo"]), None)
-    if (release is None or not release.work_complete
-            or claim["data"].get("release_revision") != release.revision
-            or claim["data"].get("base_sha") != release.base_sha):
+    release = _owner_release(events, train)
+    if release is None:
         return f"{train_id}: current release does not match the admitted Work release"
 
     if publish:
@@ -1340,8 +1337,45 @@ def repair_refusal(train_id: str, violations: list[str]) -> str:
             "Reject the attempt back to a worker, or leave the change to the user.")
 
 
-def landing_refusal(events: list[dict], train: dict) -> str | None:
-    """Why this train cannot land, as far as the log and backlog say; ``land --dry-run`` asks too."""
+def _owner_release(events: list[dict], train: dict):
+    """The release an owner-resumed landing of this one-attempt train delivers, or None."""
+    attempt, = train["attempts"]
+    claim = next((event for event in reversed(events)
+                  if event["type"] == "item.claimed" and event["data"]["attempt_id"] == attempt), None)
+    release = next((rel for rel in load_releases()
+                    if claim and rel.id == claim["item_id"] and rel.repo == train["repo"]), None)
+    if (release is None or not release.work_complete
+            or claim["data"].get("release_revision") != release.revision
+            or claim["data"].get("base_sha") != release.base_sha):
+        return None
+    return release
+
+
+def _dropped_members(events: list[dict], train: dict) -> str | None:
+    """Why the train holds work that is no longer accepted."""
+    landed = {e["data"]["attempt_id"] for e in events
+              if e["type"] == "item.landed" and e["data"]["train_id"] == train["train_id"]}
+    views = {a["attempt_id"]: v for v in project_items(events).values() for a in v.attempts}
+    releases = {r.id: r for r in load_releases()}
+    gone = []
+    for aid in train["attempts"]:
+        v = views.get(aid)
+        if aid not in landed and (v is None or v.state in ("ready", "requeued", "rejected", "parked")
+                                  or v.attempts[-1]["attempt_id"] != aid
+                                  or v.item_id not in releases or releases[v.item_id].draft):
+            gone.append(aid)
+    if gone:
+        return (f"{train['train_id']}: {', '.join(gone)} rejected, requeued or withdrawn since it was "
+                "built; rebuild the train without it")
+    return None
+
+
+def landing_refusal(events: list[dict], train: dict, *, owner: bool = False) -> str | None:
+    """Why ``land`` would refuse this train now; it changes nothing.
+
+    ``land``, its ``--dry-run`` and the next step ``status`` and ``candidates``
+    name all ask here. *owner* is ``land --resume-owner``.
+    """
     train_id = train["train_id"]
     landed = {e["data"]["attempt_id"] for e in events
               if e["type"] == "item.landed" and e["data"]["train_id"] == train_id}
@@ -1349,22 +1383,74 @@ def landing_refusal(events: list[dict], train: dict) -> str | None:
         return None
     if not train.get("passed"):
         return f"{train_id}: failed train; rebuild and pass its checks before landing"
+    if owner and (len(train["attempts"]) != 1 or _owner_release(events, train) is None):
+        return f"{train_id}: current release does not match the admitted Work release"
     if unreadable := unreadable_releases():
         known = {r.id for r in load_releases()}
         items = {a["attempt_id"]: v.item_id for v in project_items(events).values() for a in v.attempts}
         if any(items.get(a) not in known for a in train["attempts"]):
             return f"{train_id}: cannot read a release in this train; fix {'; '.join(unreadable)}"
+    if refused := _dropped_members(events, train):
+        return refused
+    repo = load_repos().get(train["repo"])
+    if repo is None:
+        return f"{train_id}: repo {train['repo']} is not in governance/repos.toml"
+    tip = git(repo.path, "rev-parse", "--verify", "--quiet", f"train/{train_id}", check=False)
+    if not tip:
+        return f"{train_id}: the train branch is missing; rebuild the train"
+    if train.get("checked_sha") and train["checked_sha"] != tip:
+        return f"{train_id}: checked tip changed; recheck the train before landing"
+    main = git(repo.path, "rev-parse", repo.main, check=False)
+    if not train.get("checked_sha") and not Path(train["worktree"]).exists() and tip != main:
+        return f"{train_id}: missing checked tip; rebuild the train"
+    from . import integrator
+    try:
+        refused = repair.check(repo, events, train, tip) or integrator._fix_warnings(
+            repo, train, events, integrator._authority())
+    except (OSError, ValueError, RuntimeError, KeyError, subprocess.SubprocessError) as exc:
+        refused = [f"uncheckable: {type(exc).__name__}: {exc}"]
+    if refused:
+        return repair_refusal(train_id, refused)
+    if main not in (train["base_sha"], tip):
+        return f"{repo.main} moved since {train_id} was built; rebuild the train"
+    if _coordinated(repo.name) and not owner and getattr(_owner_context, "guard", None) is None:
+        return f"{train_id}: owner lease required before coordinated landing"
+    if (git(repo.path, "branch", "--show-current", check=False) == repo.main
+            and git(repo.path, "status", "--porcelain", "--untracked-files=no", check=False)):
+        return f"{repo.path} has tracked changes on {repo.main}; refusing to land"
+    if repo.deploy is not None:   # last: a deploy is worth running only if nothing else refuses
+        deployed = deploy.live(events).get(train_id)
+        expires = capacity.parse_ts(deployed.get("expires_at")) if deployed else None
+        if (not deployed or expires is None or expires <= datetime.now(timezone.utc)
+                or deployed.get("checked_sha") != tip):
+            return (f"{train_id}: repo {repo.name} declares a deploy; run "
+                    f"`lanectl deploy run {train_id}` and pass its health check for this tip before landing")
     return None
 
 
-def passed_train(events: list[dict], attempt_id: str) -> str | None:
-    """The newest train holding this attempt whose latest build passed."""
+def _passed_trains(events: list[dict], attempt_id: str):
+    """Trains holding this attempt whose latest build passed, newest first."""
     seen = set()
     for e in reversed(events):
         if e["type"] == "train.built" and e["data"]["train_id"] not in seen:
             seen.add(e["data"]["train_id"])
             if e["data"]["passed"] and attempt_id in e["data"]["attempts"]:
-                return e["data"]["train_id"]
+                yield e["data"]
+
+
+def landing_step(events: list[dict], attempt_id: str) -> str | None:
+    """The command that carries a passed train of this attempt towards main, or None."""
+    for train in _passed_trains(events, attempt_id):
+        train_id = train["train_id"]
+        try:
+            owner = _coordinated(train["repo"]) and len(train["attempts"]) == 1
+            refused = landing_refusal(events, train, owner=owner)
+        except Exception:   # an overview must still answer; `land` itself says what is wrong
+            continue
+        if refused is None:
+            return f"land {train_id}" + (" --resume-owner" if owner else "")
+        if "declares a deploy" in refused:
+            return f"deploy run {train_id}"
     return None
 
 
@@ -1386,14 +1472,10 @@ def land(log: EventLog, train_id: str) -> str:
     repos = load_repos()
     repo = repos[d["repo"]]
     tip = git(repo.path, "rev-parse", f"train/{train_id}")
-    if d.get("checked_sha") and d["checked_sha"] != tip:
-        return f"{train_id}: checked tip changed; recheck the train before landing"
     if not d.get("checked_sha"):
         # Historical records predate commit-bound checks. Requalify rather than
         # treating a historical pass as evidence for an arbitrary current tip.
         checkout = Path(d["worktree"])
-        if not checkout.exists() and tip != git(repo.path, "rev-parse", repo.main):
-            return f"{train_id}: missing checked tip; rebuild the train"
         with _historical_checkout(repo, checkout, tip) as checkout:
             if (git(checkout, "rev-parse", "HEAD") != tip
                     or git(checkout, "status", "--porcelain", "--untracked-files=no")):
@@ -1405,20 +1487,8 @@ def land(log: EventLog, train_id: str) -> str:
                 return f"{train_id}: failed recheck; not landing"
         d = dict(d, checked_sha=tip)
         log.append("train.built", d)
-    from . import integrator
-    refused = repair.check(repo, events, d, tip) or integrator._fix_warnings(repo, d, events, integrator._authority())
-    if refused:
-        return repair_refusal(train_id, refused)
     requires_deploy = repo.deploy is not None
     deployed = deploy.live(events).get(train_id)
-    if requires_deploy:
-        expires = capacity.parse_ts(deployed.get("expires_at")) if deployed else None
-        if (not deployed or expires is None or expires <= datetime.now(timezone.utc)
-                or deployed.get("checked_sha") != tip):
-            return (f"{train_id}: repo {repo.name} declares a deploy; run "
-                    f"`lanectl deploy run {train_id}` and pass its health check for this tip before landing")
-    if git(repo.path, "rev-parse", repo.main) not in (d["base_sha"], tip):
-        return f"{repo.main} moved since {train_id} was built; rebuild the train"
     fixes = {}
     recorded_fixes = {(e["data"]["attempt_id"], e["data"]["commit"])
                       for e in events if e["type"] == "integrator.fix"
@@ -1433,8 +1503,6 @@ def land(log: EventLog, train_id: str) -> str:
                 log.append("integrator.fix", {"attempt_id": aid, "commit": sha, "fix_class": cls,
                                               "train_id": train_id})
     guard = getattr(_owner_context, "guard", None)
-    if _coordinated(repo.name) and guard is None:
-        return f"{train_id}: owner lease required before coordinated landing"
     if guard is not None:
         guard.assert_active()
     owner = getattr(_owner_context, "owner", None)
@@ -1449,8 +1517,6 @@ def land(log: EventLog, train_id: str) -> str:
         guard.assert_active()
     cur = git(repo.path, "branch", "--show-current", check=False)
     if cur == repo.main:
-        if git(repo.path, "status", "--porcelain", "--untracked-files=no"):
-            return f"{repo.path} has tracked changes on {repo.main}; refusing to land"
         git(repo.path, "merge", "--ff-only", "-q", tip)
     else:
         git(repo.path, "update-ref", f"refs/heads/{repo.main}", tip, d["base_sha"])
