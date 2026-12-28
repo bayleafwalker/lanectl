@@ -35,6 +35,7 @@ def test_subscription_limits_are_recognised(message):
     "Please sign in: your session expired",
     "You've hit your monthly spend limit",
     "Credit balance is too low",
+    "Limit reached: maximum context length",
     "You're out of extra usage · resets 5pm",
     "Usage limit reached. Check your billing settings.",
 ])

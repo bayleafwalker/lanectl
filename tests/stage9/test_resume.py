@@ -25,7 +25,7 @@ def invented_home(tmp_path, monkeypatch):
     (home / ".claude.json").write_text(json.dumps(ACCOUNT))
     (home / ".gitconfig").write_text("[user]\n name = t\n email = t@example.invalid\n")
     for name in list(os.environ):
-        if name.startswith(("ANTHROPIC_", "CLAUDE_", "OPENCODE_", "XDG_", "GIT_CONFIG")) \
+        if name.startswith(("ANTHROPIC_", "CLAUDE_", "OPENCODE_", "XDG_", "GIT_CONFIG", "AWS_")) \
                 and name != "XDG_RUNTIME_DIR" or name == "LANECTL_ALLOWANCE_ACCOUNT":
             monkeypatch.delenv(name)
     monkeypatch.setenv("HOME", str(home))
@@ -278,18 +278,93 @@ def test_changed_work_under_the_same_revision_is_not_started(world, monkeypatch,
     assert run(log) == []
 
 
-@pytest.mark.parametrize("path, text", [("src/calc.py", "# by hand\n"), ("elsewhere.txt", "item-a landed\n")])
-def test_work_that_may_have_landed_by_hand_is_not_redone(world, estate, path, text):
-    repo = estate[0]
-    log, clock, _ = world
-    stop(log)
-    with (repo / path).open("a") as fh:
+def commit_on(repo, path, text, message="by hand"):
+    with (Path(repo) / path).open("a") as fh:
         fh.write(text)
     subprocess.run(["git", "-C", repo, "add", "-A"], check=True)
-    subprocess.run(["git", "-C", repo, "commit", "-qm", f"by hand: {text}"], check=True)
+    subprocess.run(["git", "-C", repo, "commit", "-qm", message], check=True)
+
+
+SUB = "\ndef sub(a, b):\n    return a - b\n"
+
+
+def test_other_changes_in_scope_on_main_do_not_stop_it(world, estate):
+    log, clock, _ = world
+    stop(log)
+    commit_on(estate[0], "src/calc.py", "# unrelated, in scope\n")
     clock.now += 2 * HOUR
-    assert "may be done" in run(log)[-1]
+    assert "-> candidate" in run(log)[-1]
+    assert claims(log)[-1]["base_sha"] == claims(log)[0]["base_sha"]
+
+
+@pytest.mark.parametrize("path, text, message, why", [
+    ("src/calc.py", SUB, "by hand", "acceptance tests pass"),
+    ("elsewhere.txt", "x\n", "finish item-a by hand", "names the release"),
+    ("elsewhere.txt", "x\n", "lane(attempt): item-a-a1 [m]", "names the release"),
+])
+def test_work_that_may_be_done_is_not_redone(world, estate, path, text, message, why):
+    log, clock, _ = world
+    stop(log)
+    commit_on(estate[0], path, text, message)
+    clock.now += 2 * HOUR
+    assert why in run(log)[-1]
+    entry = row(log, clock)
+    assert entry["state"] == "needs you" and "may already be done" in entry["why"]
+    assert run(log) == [] and len(claims(log)) == 1
+    assert not list((Path(estate[0]).parent / "wt").glob("done-check-*"))
+
+
+@pytest.mark.parametrize("command, why", [
+    ("no-such-command-here", "status 127"),
+    ("exit 3", "status 3"),
+    ("sleep 30", "time limit"),
+])
+def test_acceptance_that_gives_no_answer_starts_nothing(world, command, why):
+    import re
+
+    log, clock, _ = world
+    toml = Path(os.environ["LANECTL_HOME"]) / "backlog/item-a/release.toml"
+    toml.write_text(re.sub(r"(?m)^exec = .*$", f'exec = ["{command}"]', toml.read_text()))
+    if command.startswith("sleep"):
+        lane_file().write_text(lane_file().read_text().replace("timeout_s = 2700", "timeout_s = 1"))
+    stop(log)
+    clock.now += 2 * HOUR
+    assert why in run(log)[-1]
     assert len(claims(log)) == 1 and row(log, clock)["state"] == "needs you"
+
+
+def test_a_cancel_while_the_tests_run_wins(world, monkeypatch):
+    log, clock, _ = world
+    stop(log)
+    clock.now += 2 * HOUR
+
+    def slow_and_cancelled(*args):
+        assert command(log, "cancel", "item-a") == 0      # takes the lock: the check holds none
+        return False
+
+    monkeypatch.setattr(resume, "_acceptance_passes", slow_and_cancelled)
+    assert run(log) == [] and len(claims(log)) == 1
+
+
+@pytest.mark.parametrize("setting, most", [(None, 4), (1, 1), (0, 0), ('"many"', 0)])
+def test_a_cap_over_all_releases(world, setting, most):
+    log, clock, release = world
+    if setting is not None:
+        (Path(os.environ["LANECTL_HOME"]) / "governance/integrator.toml").write_text(
+            f"resume_starts_per_5h = {setting}\n")
+    items = ["item-a", "item-b", "item-c", "item-d", "item-e"]
+    for item in items[2:]:
+        release(item, SUB_TEST)
+    lane_file().write_text(lane_file().read_text().replace("accepted_unlanded_max = 8",
+                                                           "accepted_unlanded_max = 20"))
+    for item in items:
+        stop(log, item)
+    clock.now += 2 * HOUR
+    out = run(log)
+    assert sum(line.startswith("continuing") for line in out) == most, out
+    assert sum("over all releases" in line or "integrator.toml" in line for line in out) == len(items) - most
+    clock.now += resume.ALL_PERIOD_S
+    assert sum(line.startswith("continuing") for line in run(log)) == min(most, len(items) - most)
 
 
 def test_work_landed_only_on_the_remote_is_seen_and_an_unreachable_one_waits(world, estate, tmp_path):
@@ -307,10 +382,9 @@ def test_work_landed_only_on_the_remote_is_seen_and_an_unreachable_one_waits(wor
     assert "cannot fetch" in run(log)[-1] and row(log, clock)["state"] == "due"
     git(repo, "remote", "set-url", "origin", str(bare))
     subprocess.run(["git", "clone", "-q", bare, other], check=True)
-    (other / "src/calc.py").write_text("# landed by someone else\n")
-    git(other, "commit", "-qam", "by hand")
+    commit_on(other, "src/calc.py", SUB)
     git(other, "push", "-q", "origin", "main")
-    assert "may be done" in run(log)[-1] and len(claims(log)) == 1
+    assert "may already be done" in run(log)[-1] and len(claims(log)) == 1
 
 
 @pytest.mark.parametrize("everything", [False, True])
@@ -407,8 +481,24 @@ def settings(name: str, document: dict):
 SECRET = "invented-secret-value"
 
 
+def managed(name: str, document: dict):
+    path = Path(signin.CLAUDE_MANAGED).parent / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(document))
+
+
 @pytest.mark.parametrize("named, change", [
     ("ANTHROPIC_API_KEY", lambda m: m.setenv("ANTHROPIC_API_KEY", SECRET)),
+    ("ANTHROPIC_PROFILE", lambda m: m.setenv("ANTHROPIC_PROFILE", SECRET)),
+    ("ANTHROPIC_FEDERATION_RULE_ID", lambda m: m.setenv("ANTHROPIC_FEDERATION_RULE_ID", SECRET)),
+    ("ANTHROPIC_ORGANIZATION_ID", lambda m: m.setenv("ANTHROPIC_ORGANIZATION_ID", SECRET)),
+    ("CLAUDE_SOMETHING_NOBODY_LISTED", lambda m: m.setenv("CLAUDE_SOMETHING_NOBODY_LISTED", "")),
+    ("CLAUDE_CODE_NEW_THING", lambda m: settings(".claude/settings.json", {"env": {"CLAUDE_CODE_NEW_THING": "1"}})),
+    ("profile folder", lambda m: settings(".config/anthropic/configs/default.json", {})),
+    ("managed-settings.d/10-x.json sets env", lambda m: managed("managed-settings.d/10-x.json", {"env": {}})),
+    ("sets apiKeyHelper", lambda m: managed("no-managed-settings.json", {"apiKeyHelper": SECRET})),
+    ("sets forceLoginMethod", lambda m: managed("managed-settings.d/a.json", {"forceLoginMethod": "console"})),
+    ("remote-settings.json sets env", lambda m: settings(".claude/remote-settings.json", {"env": {"A": "1"}})),
     ("ANTHROPIC_BASE_URL", lambda m: m.setenv("ANTHROPIC_BASE_URL", SECRET)),
     ("CLAUDE_CODE_OAUTH_TOKEN", lambda m: m.setenv("CLAUDE_CODE_OAUTH_TOKEN", SECRET)),
     ("CLAUDE_CODE_USE_VERTEX", lambda m: m.setenv("CLAUDE_CODE_USE_VERTEX", "1")),
@@ -433,10 +523,22 @@ def test_never_on_paid_access_or_another_sign_in(world, monkeypatch, named, chan
         assert run(log) == [] and len(claims(log)) == 1
         entry = row(log, clock)
         assert entry["state"] == "waiting" and named in entry["why"] and SECRET not in entry["why"]
-    shutil.rmtree(Path(os.environ["HOME"]) / ".claude")
+    for added in (".claude", ".config"):
+        shutil.rmtree(Path(os.environ["HOME"]) / added, ignore_errors=True)
+    shutil.rmtree(Path(signin.CLAUDE_MANAGED).with_name("managed-settings.d"), ignore_errors=True)
+    Path(signin.CLAUDE_MANAGED).unlink(missing_ok=True)
     (Path(os.environ["HOME"]) / ".claude.json").write_text(saved)
     assert run(log), "the permission was not used up by the refusal"
     assert SECRET not in log.path.read_text()
+
+
+def test_documented_harmless_variables_do_not_stop_it(world, monkeypatch):
+    log, clock, _ = world
+    for name in signin.CLAUDE_HARMLESS - {"CLAUDE_CONFIG_DIR"}:
+        monkeypatch.setenv(name, "1")
+    stop(log)
+    clock.now += 2 * HOUR
+    assert "-> candidate" in run(log)[-1]
 
 
 def test_an_unclear_sign_in_at_the_stop_goes_to_a_person(world, monkeypatch):
@@ -525,7 +627,7 @@ def test_a_start_that_fails_before_the_provider_parks_and_is_not_repeated(world,
     def broken(*a, **kw):
         raise RuntimeError("setup failed")
 
-    monkeypatch.setattr(runner, "_copy_acceptance", broken)
+    monkeypatch.setattr(runner, "_main_fingerprint", broken)
     assert ": parked" in run(log)[-1]
     assert run(log) == [] and len(claims(log)) == 2
 

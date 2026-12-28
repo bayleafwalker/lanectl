@@ -1,7 +1,8 @@
 """Which sign-in an agent CLI would use here, for ``resume``: read only, never changed.
 
 The answer is either an account digest, or the reason it cannot be trusted. Anything that
-could select an API key, a token, another address or another provider is a reason. Only
+could select an API key, a token, another address or another provider is a reason. For
+Claude this is a list of what is allowed, not of what is forbidden. Only
 names are ever reported, never values, and no token is stored: a key that identifies an
 OpenCode sign-in is kept only as part of a digest.
 """
@@ -19,9 +20,25 @@ from pathlib import Path
 CLAUDE_MANAGED = "/etc/claude-code/managed-settings.json"
 OPENCODE_MANAGED = "/etc/opencode"
 
+#: The only ``ANTHROPIC_*`` and ``CLAUDE_*`` variables that do not stop a start. Each is
+#: described in https://code.claude.com/docs/en/env-vars (read 2026-12-28) and selects
+#: neither credentials, address, provider nor billed model. lanectl itself sets none.
+CLAUDE_HARMLESS = frozenset({
+    "CLAUDE_CONFIG_DIR",                    # where settings are; the account is still compared
+    "CLAUDE_CODE_CHILD_SESSION",            # set by Claude Code in its subprocesses
+    "CLAUDE_CODE_SESSION_ID",               # set by Claude Code in its subprocesses
+    "CLAUDE_EFFORT",                        # set by Claude Code in its subprocesses
+    "CLAUDE_CODE_EFFORT_LEVEL",             # reasoning effort
+    "CLAUDE_CODE_MAX_OUTPUT_TOKENS",        # output size
+    "CLAUDE_CODE_TMPDIR",                   # temporary files
+    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+    "CLAUDE_CODE_DISABLE_TERMINAL_TITLE",
+    "CLAUDE_CODE_DISABLE_AUTO_MEMORY",
+    "CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY",
+    "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE",
+})
 _VARIABLES = {
-    "anthropic": re.compile(r"ANTHROPIC_\w*(?:KEY|TOKEN|URL|HEADERS|RESOURCE|PROJECT_ID|SOCKET)\w*"
-                            r"|CLAUDE_CODE_(?:USE|OAUTH|API_KEY)\w*|AWS_BEARER_TOKEN_BEDROCK"),
+    "anthropic": re.compile(r"(?:ANTHROPIC_|CLAUDE_).*|AWS_BEARER_TOKEN_BEDROCK"),
     "opencode": re.compile(r"OPENCODE_(?:CONFIG\w*|AUTH\w*|\w*(?:KEY|TOKEN|URL))"),
 }
 _CLAUDE_KEYS = ("apiKeyHelper", "primaryApiKey", "awsAuthRefresh", "awsCredentialExport", "gcpAuthRefresh")
@@ -37,7 +54,7 @@ def _digest(*parts: str) -> str:
 
 def _variables(provider: str, names, where: str) -> None:
     for name in sorted(names):
-        if _VARIABLES[provider].fullmatch(str(name)):
+        if name not in CLAUDE_HARMLESS and _VARIABLES[provider].fullmatch(str(name)):
             raise Unclear(f"{name} is set in {where}")
 
 
@@ -86,13 +103,31 @@ def _committed(repo: Path, sha: str, names) -> list[tuple[dict, str]]:
     return found
 
 
+def _managed(folder: Path) -> None:
+    """Settings an administrator or an organisation pushes override the person's own."""
+    main = Path(CLAUDE_MANAGED)
+    parts = main.with_name("managed-settings.d")
+    paths = [(main, "managed settings"), (folder / "remote-settings.json", "remote-settings.json")]
+    if parts.exists():
+        paths += [(parts / name, f"managed-settings.d/{name}")
+                  for name in sorted(os.listdir(parts)) if name.endswith(".json")]
+    for path, label in paths:
+        for key in _file(path, label) or {}:
+            if key == "env" or key in _CLAUDE_KEYS or key.startswith("forceLogin"):
+                raise Unclear(f"{label} sets {key}")
+
+
 def _claude(env, home: Path, repo: Path, sha: str) -> str:
-    _variables("anthropic", [name for name, value in env.items() if value], "the environment")
+    _variables("anthropic", env, "the environment")
+    for base in {home / ".config", Path(env.get("XDG_CONFIG_HOME") or home / ".config")}:
+        if (base / "anthropic").exists():
+            raise Unclear("an API profile folder exists (.config/anthropic)")
     folder = Path(env.get("CLAUDE_CONFIG_DIR") or home / ".claude")
+    _managed(folder)
     state = (folder if env.get("CLAUDE_CONFIG_DIR") else home) / ".claude.json"
     documents = [(_file(path, label), label) for path, label in (
         (state, ".claude.json"), (folder / "settings.json", "settings.json"),
-        (folder / "settings.local.json", "settings.local.json"), (Path(CLAUDE_MANAGED), "managed settings"))]
+        (folder / "settings.local.json", "settings.local.json"))]
     documents += _committed(repo, sha, (".claude/settings.json", ".claude/settings.local.json"))
     for document, label in documents:
         if document is None:

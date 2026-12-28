@@ -25,7 +25,8 @@ _LIMIT = re.compile(
     r"|(?:(?:5-hour|session|weekly|monthly) )?(?:usage )?limit (?:has been )?reached)",
     re.IGNORECASE)
 # Money, not time: waiting does not clear these.
-_SPEND = re.compile(r"spend(?:ing)? limit|credit balance|out of (?:extra usage|credits)|billing",
+# A full context window is an ordinary failure, whatever it calls itself.
+_SPEND = re.compile(r"spend(?:ing)? limit|credit balance|out of (?:extra usage|credits)|billing|context length",
                     re.IGNORECASE)
 _HINT = re.compile(r"429|rate.?limit|usage.?limit|quota|limit reached", re.IGNORECASE)
 

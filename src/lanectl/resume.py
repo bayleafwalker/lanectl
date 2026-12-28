@@ -19,9 +19,14 @@ import dataclasses
 import hashlib
 import json
 import os
+import re
+import shutil
+import signal
 import subprocess
 import sys
+import tempfile
 import time
+import tomllib
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -37,6 +42,9 @@ AFTER_RESET_S = 60
 GIVE_UP_S = 8 * 86400
 #: Unattended starts per release: (period in seconds, most starts).
 START_LIMITS = ((5 * 3600, 2), (7 * 86400, 6))
+#: Unattended starts over all releases per 5 hours, unless ``resume_starts_per_5h`` in
+#: ``governance/integrator.toml`` says otherwise.
+ALL_STARTS, ALL_PERIOD_S = 4, 5 * 3600
 
 WAITING, DUE, PERSON = "waiting", "due", "needs you"
 CONTINUED, CANCELLED, SUPERSEDED = "continued", "cancelled", "taken over"
@@ -91,7 +99,7 @@ def _records(log) -> list[dict]:
     for line in text.splitlines():
         try:
             record = json.loads(line)
-            if record["kind"] not in ("allow", "cancel", "launched", "rescheduled", "handed"):
+            if record["kind"] not in ("allow", "cancel", "claimed", "launched", "rescheduled", "handed"):
                 raise ValueError
             record["after"] = int(record["after"])
         except (ValueError, KeyError, TypeError):
@@ -151,6 +159,7 @@ class State:
     #: release -> position of the last cancellation; None stands for all releases
     cancelled: dict
     claimed: dict[str, int]      # attempt -> position of its claim
+    starts: list[float]          # when any release was claimed by itself
 
 
 def project(events: list[dict], records: list[dict]) -> State:
@@ -164,6 +173,7 @@ def project(events: list[dict], records: list[dict]) -> State:
     allows: dict[str, tuple[int, dict]] = {}
     launched: dict[str, list[float]] = {}
     latched: set[str] = set()
+    starts: list[float] = []
     for position, event, record in _merged(events, records):
         if record is not None:
             kind, release = record["kind"], record["release"]
@@ -177,6 +187,8 @@ def project(events: list[dict], records: list[dict]) -> State:
                     launched.pop(release, None)
                 if wait and (record["by"] == "person" or not wait.get("latch")):
                     wait.pop("closed", None)
+            elif kind == "claimed":
+                starts.append(record["at"])
             elif kind == "launched":
                 launched.setdefault(release, []).append(record["at"])
             elif kind == "handed":
@@ -228,7 +240,7 @@ def project(events: list[dict], records: list[dict]) -> State:
                 and claimed[attempt] > stop_of(release):
             unused[release] = data.get("work_digest"), f"given to the run; {attempt} is open"
     waits = sorted(found.values(), key=lambda w: (w["stopped_at"], w["item_id"]))
-    return State(waits, unused, cancelled, claimed)
+    return State(waits, unused, cancelled, claimed, starts)
 
 
 def _state(log, events: list[dict] | None = None) -> State:
@@ -396,37 +408,116 @@ def entries(log, events: list[dict], now: float) -> list[dict]:
 
 # --- starting --------------------------------------------------------------------------------
 
-def _on_main(rel, repo) -> tuple[str | None, bool]:
-    """``(reason not to start, whether to try again)``: the work may have landed by hand."""
-    from .config import match
+class CannotRun(Exception):
+    """The acceptance tests gave no answer."""
 
+
+def _acceptance_passes(rel, lane, repo, tip: str) -> bool:
+    """Run the release's acceptance on ``tip``, in the lane's sandbox and time limit."""
+    from . import runner
+    from . import sandbox as sandboxing
+    from .config import home
+    from .events import state_dir
+
+    if not rel.acceptance.exec or repo.train_isolation == "appservice":
+        raise CannotRun("no acceptance command can be run here")
+    env = {k: v for k, v in os.environ.items() if k != "CREDENTIALS_DIRECTORY"}
+    deadline = time.monotonic() + lane.timeout_s
+    repo.worktree_root.mkdir(parents=True, exist_ok=True)
+    folder = Path(tempfile.mkdtemp(prefix="done-check-", dir=repo.worktree_root))
+    try:
+        checkout = folder / "checkout"
+        runner.git(repo.path, "clone", "-q", "--shared", "--no-checkout", str(repo.path), str(checkout))
+        runner.git(checkout, "checkout", "-q", "--detach", tip)
+        runner.git(checkout, "remote", "remove", "origin")
+        runner._copy_acceptance(rel, checkout)
+        roots = [*lane.sandbox.get("readonly", ()), str(state_dir().resolve()), str(home().resolve()),
+                 str(Path(repo.path).resolve())]
+        box = sandboxing.from_lane(dict(lane.sandbox, readonly=list(dict.fromkeys(roots))),
+                                   (str(checkout.resolve()),), lane.timeout_s + 60)
+
+        def code(command: str) -> int:
+            child = subprocess.Popen(box.wrap_shell(command, checkout), shell=True, cwd=checkout, env=env,
+                                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL, start_new_session=True)
+            try:
+                return child.wait(timeout=max(0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                os.killpg(child.pid, signal.SIGKILL)      # our own child's group
+                child.wait()
+                box.cancel()
+                raise CannotRun("the acceptance tests ran past the lane's time limit") from None
+
+        if code("true"):
+            raise CannotRun("the sandbox does not start")
+        if repo.setup_cmd and code(repo.setup_cmd):
+            raise CannotRun("the setup command fails on main")
+        for command in rel.acceptance.exec:
+            status = code(command)
+            if status in (1, 2):       # a test failure; 2 is also pytest's missing import
+                return False
+            if status:
+                raise CannotRun(f"an acceptance command ended with status {status}")
+        return True
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def _done_check(rel, lane, repo) -> tuple[str, str, str]:
+    """Whether the work may have landed by hand: ``(verdict, why, local main)``.
+
+    The verdict is ``start``, ``ask`` a person, or ``later`` when main cannot be seen.
+    """
     def git(*args):
         return subprocess.run(["git", "-C", str(repo.path), *args], capture_output=True, text=True,
                               stdin=subprocess.DEVNULL, timeout=60,
                               env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
 
+    local = ""
     try:
-        refs = [f"refs/heads/{repo.main}"]
+        head = git("rev-parse", "--verify", f"refs/heads/{repo.main}")
+        if head.returncode:
+            return "ask", f"cannot find {repo.main} to see whether the work landed", local
+        local = head.stdout.strip()
+        tips = [local]
         for remote in git("remote").stdout.split():
             fetched = git("fetch", "-q", "--no-tags", remote, repo.main)
             head = git("rev-parse", "--verify", "FETCH_HEAD")
             if fetched.returncode or head.returncode:
-                return f"cannot fetch {repo.main} from {remote} to see whether the work landed", True
-            refs.append(head.stdout.strip())
-        for ref in refs:       # the local branch, then what each remote holds now
-            if git("merge-base", "--is-ancestor", rel.base_sha, ref).returncode:
-                return f"cannot tell what {repo.main} holds beyond the release's base", False
-            changed = git("diff", "--name-only", "--no-renames", "-z", rel.base_sha, ref)
-            subjects = git("log", "--format=%B", f"{rel.base_sha}..{ref}")
-            if changed.returncode or subjects.returncode:
-                return f"cannot compare {repo.main} with the release's base", False
-            touched = [p for p in changed.stdout.split("\0") if p and match(p, rel.scope_paths)]
-            if touched or rel.id in subjects.stdout:
-                return (f"{repo.main} changed since the release's base ({touched[0] if touched else rel.id});"
-                        " the work may be done: check, then rebase the release"), False
-    except (OSError, subprocess.TimeoutExpired):
-        return f"cannot inspect {repo.main}", True
-    return None, False
+                return "later", f"cannot fetch {repo.main} from {remote} to see whether the work landed", local
+            tips.append(head.stdout.strip())
+        tips = list(dict.fromkeys(tips))
+        named = re.compile(rf"(?<![\w-]){re.escape(rel.id)}(?:-a\d+)?(?![\w-])")
+        for tip in tips:
+            messages = git("log", "--format=%B", f"{rel.base_sha}..{tip}")
+            if messages.returncode:
+                return "ask", f"cannot read what {repo.main} holds since the release's base", local
+            if named.search(messages.stdout):
+                return "ask", f"may already be done: a commit on {repo.main} names the release", local
+        for tip in tips:
+            if _acceptance_passes(rel, lane, repo, tip):
+                return "ask", f"may already be done: its acceptance tests pass on {repo.main}", local
+    except CannotRun as why:
+        return "ask", f"cannot tell whether it is already done: {why}", local
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        return "ask", f"cannot tell whether it is already done ({type(exc).__name__})", local
+    return "start", "", local
+
+
+def _starts_allowed() -> tuple[int, str]:
+    """The cap over all releases, and where it comes from; an unclear file allows none."""
+    from .config import home
+    from .landing import DEFAULT_AUTHORITY
+
+    try:
+        value = tomllib.loads((home() / DEFAULT_AUTHORITY).read_text()).get("resume_starts_per_5h", ALL_STARTS)
+    except FileNotFoundError:
+        value = ALL_STARTS
+    except (OSError, ValueError):
+        return 0, f"cannot read {DEFAULT_AUTHORITY}"
+    if type(value) is not int or value < 0:
+        return 0, f"resume_starts_per_5h in {DEFAULT_AUTHORITY} is not a count"
+    return value, f"the cap of {value} automatic starts in 5 hours over all releases is reached"
 
 
 def _open_resume_claims(events: list[dict], records: list[dict]) -> list[tuple[str, dict]]:
@@ -458,10 +549,31 @@ def _stopped(events: list[dict], release: str, claim: dict) -> dict:
             "claim": by_type["item.claimed", stopped], "permit": None}
 
 
+def _candidates(ctx: Context, state: State, records: list[dict], lane_name: str, now: float,
+                hold: dict) -> list[tuple[dict, str | None]]:
+    """``(stop, cut-off claim or None)`` of what could start now."""
+    found = []
+    for release, claim in _open_resume_claims(ctx.events, records):
+        cancel = max(state.cancelled.get(release, -1), state.cancelled.get(None, -1))
+        if claim["lane"] != lane_name or cancel > state.claimed[claim["attempt_id"]] \
+                or any(r["kind"] == "handed" and r.get("claim") == claim["attempt_id"] for r in records):
+            continue
+        wait = _stopped(ctx.events, release, claim)
+        if refused := _changed(ctx, wait) or _sign_in(ctx, wait):
+            hold.setdefault(release, refused)
+        else:
+            found.append((wait, claim["attempt_id"]))
+    for wait in state.waits:
+        if wait["claim"]["lane"] == lane_name and assess(ctx, wait, state.waits, now)[0] == DUE:
+            found.append((wait, None))
+    return found
+
+
 def claim_next(log, lane_name: str, *, now: float | None = None, hold: dict | None = None):
     """Record the claim for one due entry; ``(claim, stop)`` or None. ``hold`` collects refusals.
 
     The claim is the single record that both starts the work and uses the permission up.
+    Acceptance tests run outside the log lock; everything else is read again under it.
     """
     from . import adapters, delivery_policy, reap, runner
     from . import sandbox as sandboxing
@@ -474,47 +586,59 @@ def claim_next(log, lane_name: str, *, now: float | None = None, hold: dict | No
     with log.locked():
         ctx = Context(log.read())
         runner.sync_releases(log, list(ctx.releases.values()))
-        ctx.events = events = log.read()
+        ctx.events = log.read()
         records = _records(log)
-        state = project(events, records)
-        candidates = []
-        for release, claim in _open_resume_claims(events, records):
-            cancel = max(state.cancelled.get(release, -1), state.cancelled.get(None, -1))
-            if claim["lane"] != lane_name or cancel > state.claimed[claim["attempt_id"]]:
-                continue
-            wait = _stopped(events, release, claim)
-            refused = _changed(ctx, wait) or _sign_in(ctx, wait)
-            if refused:
-                hold[release] = refused
-            else:
-                candidates.append((wait, claim["attempt_id"]))
+        state = project(ctx.events, records)
         for wait in state.waits:
-            status = assess(ctx, wait, state.waits, now)[0]
             answer, until = allowance.can_start(_readings(wait), now)
-            if status == WAITING and answer == "after" \
-                    and (wait["reset_at"] is None or until > wait["reset_at"]):
+            if answer == "after" and (wait["reset_at"] is None or until > wait["reset_at"]) \
+                    and assess(ctx, wait, state.waits, now)[0] == WAITING:
                 # Keep the later reset, in case the reading is gone next time.
-                _write(log, events, "rescheduled", wait["item_id"], attempt=wait["attempt_id"], at=until)
-            if status == DUE and wait["claim"]["lane"] == lane_name:
-                candidates.append((wait, None))
-        items = project_items(events)
-        for wait, predecessor in candidates:
-            item, claim = wait["item_id"], wait["claim"]
+                _write(log, ctx.events, "rescheduled", wait["item_id"], attempt=wait["attempt_id"], at=until)
+    records = _records(log)
+    for wait, predecessor in _candidates(ctx, project(ctx.events, records), records, lane_name, now, hold):
+        item = wait["item_id"]
+        if item in hold:
+            continue
+        cap, cap_reached = _starts_allowed()
+        if sum(1 for at in project(ctx.events, records).starts if now - at < ALL_PERIOD_S) >= cap:
+            hold[item] = cap_reached
+            continue
+        rel, lane, repo = ctx.current(item, lane_name)
+        verdict, why, main = _done_check(rel, lane, repo)
+        with log.locked():
+            ctx = Context(log.read())
+            records = _records(log)
+            state = project(ctx.events, records)
+            # Cancelled, taken over or changed while the tests ran: then it is not there now.
+            still = [c for c in _candidates(ctx, state, records, lane_name, now, hold) if c[0]["item_id"] == item]
+            if not still:
+                continue
+            wait, predecessor = still[0]
+            events, claim = ctx.events, wait["claim"]
 
             def hand(reason: str, **more) -> None:
-                _write(log, events, "handed", item, attempt=wait["attempt_id"], reason=reason, **more)
+                _write(log, events, "handed", item, attempt=wait["attempt_id"], reason=reason,
+                       claim=predecessor, **more)
 
+            if verdict != "start":
+                hold[item] = why
+                if verdict == "ask":
+                    hand(why)
+                continue
+            rel, lane, repo = ctx.current(item, lane_name)
+            if runner.git(repo.path, "rev-parse", f"refs/heads/{repo.main}", check=False) != main:
+                hold[item] = f"{repo.main} moved while it was being checked"
+                continue
             starts = next((w["starts"] for w in state.waits if w["item_id"] == item), [])
             if any(sum(1 for at in starts if now - at < period) >= most for period, most in START_LIMITS):
                 hand("start limit reached", latch=True)
                 continue
-            rel, lane, repo = ctx.current(item, lane_name)
-            reason, again = _on_main(rel, repo)
-            if reason:
-                hold[item] = reason
-                if not again:
-                    hand(reason)
+            cap, cap_reached = _starts_allowed()
+            if sum(1 for at in state.starts if now - at < ALL_PERIOD_S) >= cap:
+                hold[item] = cap_reached
                 continue
+            items = project_items(events)
             running, today, unlanded = runner.cap_usage(events, items, lane.lane)
             daily = lane.caps.get("items_per_day")
             reasons = readiness(rel, lane, ctx.repos)
@@ -523,9 +647,9 @@ def claim_next(log, lane_name: str, *, now: float | None = None, hold: dict | No
             if running - (predecessor is not None) >= lane.caps["concurrency"] \
                     or (daily is not None and today >= daily) or unlanded >= lane.caps["accepted_unlanded_max"]:
                 reasons.append("lane caps are full")
-            verdict = runner._provider_admission(events, rel, claim["model"])
-            if verdict["decision"] == "block":
-                reasons.extend(verdict["reasons"])
+            admission = runner._provider_admission(events, rel, claim["model"])
+            if admission["decision"] == "block":
+                reasons.extend(admission["reasons"])
             if reasons:
                 hold[item] = "; ".join(reasons)
                 continue
@@ -536,6 +660,7 @@ def claim_next(log, lane_name: str, *, now: float | None = None, hold: dict | No
             if predecessor:
                 runner.reconcile_capacity(log, events, predecessor, actual=None, outcome="recovered", item_id=item)
                 extra["replaces_attempt_id"] = predecessor
+            _write(log, events, "claimed", item, claim=attempt_id, at=now)
             log.append("item.claimed", {
                 "attempt_id": attempt_id, "resumes_attempt_id": wait["attempt_id"], **extra,
                 "lane": lane.lane, "lane_revision": lane.revision, "lane_digest": lane.digest,

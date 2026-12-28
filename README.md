@@ -65,21 +65,27 @@ lanectl resume cancel <release>...     # or --all: withdraw permission, in every
 
 "Continue" is a new attempt from the same base commit, linked to the stopped one; files the
 stopped attempt wrote stay on its `lane/` branch. One permission is one start, and a release
-gets at most 2 automatic starts in 5 hours and 6 in 7 days (only `resume allow` typed on a
-terminal clears that). When in doubt it does not start, and `lanectl resume` says why:
+gets at most 2 automatic starts in 5 hours and 6 in 7 days. Over all releases there are at
+most 4 in 5 hours (`resume_starts_per_5h` in `governance/integrator.toml`). Only `resume allow`
+typed on a terminal clears a release's limit; lanectl cannot tell who is typing, so any program
+that runs it on a terminal counts as a person. When in doubt it does not start, and `lanectl resume` says why:
 
 - **What counts as a limit:** Claude Code's error result, or OpenCode's `error` event
   (`provider.go-limit`, else its wording). Codex is not covered. Anything else is an ordinary
   failure.
 - **Same work:** the release, its acceptance files, the lane and the repository settings must be
   as they were, also under the same revision number.
-- **Not already done:** if the main branch (local or remote) changed a file in the release's
-  scope, or names the release, since its base, check and rebase the release. In a busy
-  repository this is the usual reason not to start.
+- **Not already done:** before a start, the release's acceptance tests run on the current main
+  (local and remote) in the lane's sandbox and time limit. If they pass, a commit since the base
+  names the release, or they cannot be run, you are asked instead. If they fail it starts, from
+  the release's base like any new attempt.
 - **Same sign-in:** a Claude subscription account or OpenCode Go key, identified by a digest.
-  An API key, token variable, key helper, other base URL or own provider settings, in the
-  environment or the CLI's settings files, stops the start and is named (never its value).
-  lanectl cannot see what the provider bills on its own side (extra usage, "use balance").
+  For Claude, any `ANTHROPIC_*` or `CLAUDE_*` variable outside a short documented list (in the
+  environment or a settings `env` block), an API key or key helper, a `.config/anthropic` folder,
+  or managed settings with `env`, a key helper or sign-in settings stop the start. For OpenCode,
+  an API key, config variable or own provider settings do. The name is shown, never its value.
+  So run the timer from a plain environment, not from inside a Claude Code session. lanectl
+  cannot see what a provider bills on its own side (extra usage, "use balance").
 - Without a reset time in the message, OpenCode Go's window length plus 10 minutes is tried
   once; otherwise it waits for an `allowance` reading and goes to you after 8 days.
 
