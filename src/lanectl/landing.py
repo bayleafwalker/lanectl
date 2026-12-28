@@ -6,9 +6,10 @@ compares recorded advice with the landings that followed.  The shadow never
 lands anything; ``lanectl land`` remains the operator's judgment call.
 
 Authority lives in the planner-owned ``governance/integrator.toml``:
-``fix_budget_lines`` bounds how large an integrator fix may be before the
-attempt should be requeued instead, and ``allowed_fix_classes`` says which fix
-classes the integrator may apply itself.
+``allowed_fix_classes`` says which fix classes the integrator may apply itself,
+and ``fix_budget_lines`` bounds how large such a fix may be before the attempt
+should be requeued instead, except for ``unlimited_fix_classes``.  What a fix may
+touch is decided by ``gates/repair.py``.
 """
 from __future__ import annotations
 
@@ -34,6 +35,7 @@ def load_authority(path: str | Path | None = None) -> dict:
         "autonomous_classes": list(raw.get("autonomous_classes", ())),
         "fix_budget_lines": int(raw.get("fix_budget_lines", 0)),
         "allowed_fix_classes": list(raw.get("allowed_fix_classes", ())),
+        "unlimited_fix_classes": list(raw.get("unlimited_fix_classes", ())),
     }
     if "integrator_host" in raw:
         if not isinstance(raw["integrator_host"], str) or not raw["integrator_host"]:
@@ -169,6 +171,7 @@ def fix_budget(events: list[dict], authority: dict, fix_lines: dict) -> list[str
     """Warn about integrator fixes outside the authority's class or size budget."""
     allowed = set(authority.get("allowed_fix_classes") or ())
     budget = authority.get("fix_budget_lines")
+    unlimited = set(authority.get("unlimited_fix_classes") or ())
     warnings = []
     for ev in events:
         if not isinstance(ev, dict) or ev.get("type") != "integrator.fix":
@@ -179,6 +182,8 @@ def fix_budget(events: list[dict], authority: dict, fix_lines: dict) -> list[str
             warnings.append(
                 f"{aid}: fix {commit} class {cls!r} is not allowed "
                 f"(allowed: {', '.join(sorted(allowed)) or 'none'})")
+            continue
+        if cls in unlimited:
             continue
         lines = (fix_lines or {}).get(commit)
         if (isinstance(lines, (int, float)) and not isinstance(lines, bool)

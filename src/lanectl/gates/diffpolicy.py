@@ -4,6 +4,7 @@ Governance path. Cheapest gate; runs before anything executes worker code.
 """
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 from dataclasses import dataclass, field
@@ -22,27 +23,41 @@ class FileChange:
     added_lines: list[str] = field(default_factory=list)
 
 
-def _git(repo: Path, *args: str) -> str:
-    return subprocess.run(["git", "-C", str(repo), *args], check=True,
-                          capture_output=True, text=True).stdout
+# Plumbing with every option stated, so local git settings cannot hide a change.
+DIFF = ("diff-tree", "-r", "--no-renames", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none")
+
+
+def git_raw(repo: Path, *args: str) -> str:
+    """Git output as written: no replace refs, and no newline or encoding translation."""
+    out = subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True,
+                         env=dict(os.environ, GIT_NO_REPLACE_OBJECTS="1")).stdout
+    return out.decode("utf-8", "surrogateescape")
 
 
 def collect(repo: Path, base: str, head: str) -> list[FileChange]:
     changes: dict[str, FileChange] = {}
-    for line in _git(repo, "diff", "--no-renames", "--name-status", base, head).splitlines():
-        status, path = line.split("\t", 1)
+    fields = git_raw(repo, *DIFF, "--name-status", "-z", base, head).split("\0")
+    for status, path in zip(fields[::2], fields[1::2]):
         changes[path] = FileChange(status[0], path)
-    for line in _git(repo, "diff", "--no-renames", "--numstat", base, head).splitlines():
-        a, d, path = line.split("\t", 2)
+    for row in git_raw(repo, *DIFF, "--numstat", "-z", base, head).split("\0"):
+        if not row:
+            continue
+        a, d, path = row.split("\t", 2)
         if path in changes:
             changes[path].added = int(a) if a != "-" else 0
             changes[path].deleted = int(d) if d != "-" else 0
-    cur = None
-    for line in _git(repo, "diff", "--no-renames", "-U0", base, head).splitlines():
-        if line.startswith("+++ "):
-            cur = line[6:] if line.startswith("+++ b/") else None
-        elif line.startswith("+") and not line.startswith("+++") and cur in changes:
-            changes[cur].added_lines.append(line[1:])
+    for path, change in changes.items():
+        # One file per call, so no filename is read back out of the patch.  Only "\n"
+        # ends a line, and every "+" line inside a hunk is content, whatever follows.
+        in_hunk = False
+        patch = git_raw(repo, "--literal-pathspecs", *DIFF, "-p", "--text", "-U0", base, head, "--", path)
+        for line in patch.split("\n"):
+            if line.startswith("diff --git "):
+                in_hunk = False
+            elif line.startswith("@@"):
+                in_hunk = True
+            elif in_hunk and line.startswith("+"):
+                change.added_lines.append(line[1:])
     return list(changes.values())
 
 

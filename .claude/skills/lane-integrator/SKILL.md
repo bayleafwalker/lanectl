@@ -20,7 +20,7 @@ lanectl report                      # precision, MPREC, fix classes, landing_sha
 ```
 
 Read `governance/integrator.toml` once per session: `autonomous_classes` (empty
-= every plan is advisory), `fix_budget_lines`, `allowed_fix_classes`.
+= every plan is advisory) and `allowed_fix_classes`.
 
 ## 2. Review a candidate or parked attempt
 
@@ -58,19 +58,19 @@ Fix only on the train worktree, one commit per attempt and per cause, never
 folded into the worker's commit:
 
 ```sh
-cd <worktree>
-# fix(<attempt_id>): [spec-gap] <what>
-# fix(<attempt_id>): [model-error] <what>
-# fix(<attempt_id>): [gate-gap] <what>
+cd <worktree>   # <fix_class>: spec-gap, model-error or gate-gap
 git commit -m "fix(<attempt_id>): [<fix_class>] <what> and why>"
 lanectl recheck <train_id>               # records the passing check for the exact updated tip
 ```
 
-Budget from `governance/integrator.toml`: `fix_budget_lines` (default 30,
-aggregate added + deleted per attempt) and `allowed_fix_classes` (default `spec-gap`, `gate-gap`).
-Beyond either — too large, or a class such as `model-error` that is not
-allowed — do not fix: `lanectl reject <attempt_id> "<reason>"` to requeue, and
-leave the class on record for the planner to ratchet.
+`governance/integrator.toml`: `allowed_fix_classes`; `fix_budget_lines` (30,
+added + deleted, cumulative) except for `unlimited_fix_classes` (`model-error`).
+`land` enforces both, refuses unlabelled repairs, and refuses a repair outside
+release scope, on protected or acceptance files, changing an existing test file,
+or with skip markers, dependencies, symlinks or binaries. Never get around it:
+`lanectl reject`, or leave it to the user. The class is your title; title truly.
+lanectl 0.4.0 and older refuse none of this: make no `model-error` repair with them.
+Read every repair diff; then run every delivery gate.
 
 ## 5. Land or reject the train
 

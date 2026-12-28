@@ -1,10 +1,17 @@
-# Integrator authority v1 (planner-owned). Stage 4 runs the integrator in shadow:
+# Integrator authority v2 (planner-owned). Stage 4 runs the integrator in shadow:
 # it plans landings; the operator (planner session) still lands.
-revision = 1
+revision = 2
 # Task classes whose landing the shadow integrator may plan as "land" on an
 # evaluator accept. Empty = every plan is advisory; promotion is the operator's call.
 autonomous_classes = []
-# An integrator fix larger than this (added + deleted lines) should be a requeue instead.
+# Repair cap: added + deleted lines, cumulative per attempt and train, for every
+# class except those in unlimited_fix_classes.
 fix_budget_lines = 30
+# No line cap for a model-error repair (operator, 2026-12-27). spec-gap and
+# gate-gap keep the cap.
+unlimited_fix_classes = ["model-error"]
 # Fix classes the integrator may apply itself; anything else goes back to a lane.
-allowed_fix_classes = ["spec-gap", "gate-gap"]
+# `lanectl land` enforces the classes and the cap, by hand and headless, and refuses
+# unlabelled repairs and paths a repair may not touch (src/lanectl/gates/repair.py).
+# autonomous_classes is separate and stays empty.
+allowed_fix_classes = ["spec-gap", "gate-gap", "model-error"]
