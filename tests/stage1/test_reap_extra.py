@@ -43,6 +43,7 @@ def test_cli_reap_closes_stale_attempt(tmp_path, monkeypatch):
     home = tmp_path / "home"
     (home / "governance" / "lanes").mkdir(parents=True)
     (home / "governance" / "lanes" / "implement.toml").write_text(LANE)
+    (home / "governance" / "repos.toml").write_text("[repos]\n")   # reap refuses a folder that is not a home
     monkeypatch.setenv("LANECTL_HOME", str(home))
     monkeypatch.setenv("LANECTL_STATE", str(tmp_path / "state"))
     log = EventLog()

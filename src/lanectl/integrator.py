@@ -204,7 +204,8 @@ def _cycle(log, allowed, max_trains, publish_fn, only_attempt=None):
     views = project_items(log.read())
     active = {a['attempt_id'] for v in views.values() if v.state == 'in-train' for a in v.attempts[-1:]}
     ready_trains = [d for d in trains.values() if d['passed'] and set(d['attempts']) & active
-                    and (only_attempt is None or set(d['attempts']) == {only_attempt})]
+                    and (only_attempt is None or set(d['attempts']) == {only_attempt})
+                    and not runner._dropped_members(log.read(), d)]
     grouped = {}
     for candidate in runner.candidates(log):
         if only_attempt is not None and candidate["attempt_id"] != only_attempt:
@@ -234,6 +235,9 @@ def _cycle(log, allowed, max_trains, publish_fn, only_attempt=None):
             lines.append(f"{train['train_id']}: authority held")
             continue
         repo = repos[train['repo']]
+        if not runner.git(repo.path, 'rev-parse', '--verify', '--quiet', f"train/{train['train_id']}", check=False):
+            lines.append(f"{train['train_id']}: train branch is missing; rebuild the train")
+            continue
         if _fix_warnings(repo, train, events, authority):
             lines.append(f"{train['train_id']}: fix budget held")
             continue

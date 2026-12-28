@@ -84,7 +84,10 @@ def build(log, now: datetime | None = None) -> dict:
            "allowance": allowance_cli.build(events, now),
            "waiting": waiting,
            "metrics": runner.metrics(events)}
-    doc["next"] = _next(doc)
+    items = project_items(events)
+    step = runner.landing_step(events, [items[n["id"]].attempts[-1]["attempt_id"]
+                                        for n in needs if n["state"] == "in-train"])
+    doc["next"] = _next(doc, step)
     return doc
 
 
@@ -93,14 +96,19 @@ def _lanes(events: list[dict]) -> list[dict]:
     return lanes.rows(events)
 
 
-def _next(doc: dict) -> list[str]:
+def _next(doc: dict, step: str | None = None) -> list[str]:
     out = []
     by_state: dict[str, dict] = {}
     for n in doc["needs_you"]:
         by_state.setdefault(n["state"], n)   # the first row of each state, in log order
+    rebuild = None
     if "in-train" in by_state:
-        out.append("lanectl candidates")
-    if "candidate" in by_state:
+        if step:
+            out.append(f"lanectl {step}")
+        else:   # no train of it can land: build one
+            rebuild = f"lanectl train {by_state['in-train']['repo']}"
+            out.append(rebuild)
+    if "candidate" in by_state and f"lanectl train {by_state['candidate']['repo']}" != rebuild:
         out.append(f"lanectl train {by_state['candidate']['repo']}")
     if "parked" in by_state:
         out.append(f"lanectl backlog show {by_state['parked']['id']}")

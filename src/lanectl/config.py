@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import sys
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
@@ -235,9 +236,38 @@ def load_repos(root: Path | None = None) -> dict[str, RepoSpec]:
     return out
 
 
+def _check_types(release_dir: Path, raw: dict, acc) -> None:
+    scope = raw.get("scope", {})
+    if not isinstance(acc, dict) or not isinstance(scope, dict):
+        raise ContractError(f"{release_dir}: scope and acceptance must be tables")
+    for key in ("id", "repo", "base_sha", "title", "outcome", "task_class", "size", "data_class", "work"):
+        if key in raw and not isinstance(raw[key], str):
+            raise ContractError(f"{release_dir}: {key} must be a string")
+    for table, key in ((raw, "eligible_lanes"), (raw, "constraints"), (raw, "escalate_when"),
+                       (scope, "paths"), (acc, "exec"), (acc, "files")):
+        value = table.get(key, [])
+        if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+            raise ContractError(f"{release_dir}: {key} must be a list of strings")
+
+
+def release_dirs(root: Path | None = None) -> list[Path]:
+    """Backlog folders that hold a release, including those that cannot be looked into."""
+    found = []
+    for folder in sorted(((root or home()) / "backlog").glob("*")):
+        try:
+            (folder / "release.toml").stat()
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError:
+            pass   # reading it fails too, and that names it
+        found.append(folder)
+    return found
+
+
 def load_release(release_dir: Path) -> WorkRelease:
     raw = tomllib.loads((release_dir / "release.toml").read_text())
     acc = raw.get("acceptance", {})
+    _check_types(release_dir, raw, acc)
     try:
         return WorkRelease(
             id=raw["id"], repo=raw["repo"], base_sha=raw["base_sha"], title=raw["title"],
@@ -260,6 +290,29 @@ def load_release(release_dir: Path) -> WorkRelease:
         raise ContractError(f"{release_dir}: missing {exc}") from exc
 
 
+warned_releases: set[str] = set()   # each unreadable release is named once per command
+
+
+def _scan_releases(root: Path | None) -> tuple[list[WorkRelease], list[str]]:
+    releases, unreadable = [], []
+    for folder in release_dirs(root):
+        path = folder / "release.toml"
+        try:
+            releases.append(load_release(folder))
+        except Exception as exc:   # one bad file must not hide or stop the others
+            unreadable.append(f"{path}: {exc}")
+    return releases, unreadable
+
+
 def load_releases(root: Path | None = None) -> list[WorkRelease]:
-    base = (root or home()) / "backlog"
-    return [load_release(p.parent) for p in sorted(base.glob("*/release.toml"))]
+    """Every release that can be read; the others are named on stderr and left out."""
+    releases, unreadable = _scan_releases(root)
+    for line in unreadable:
+        if line not in warned_releases:
+            warned_releases.add(line)
+            print(f"warning: skipping unreadable release {line}", file=sys.stderr)
+    return releases
+
+
+def unreadable_releases(root: Path | None = None) -> list[str]:
+    return _scan_releases(root)[1]
