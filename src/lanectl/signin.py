@@ -314,14 +314,17 @@ def no_asking():
 
 
 def ask(env=None) -> None:
-    """Get OpenCode's answer now, if a console account is active and there is no fresh one."""
+    """Get OpenCode's answer now, if a console account is active and there is no fresh one.
+
+    Never raises an ordinary error: no answer leaves the launch with no answer, and no start.
+    """
     env = os.environ if env is None else env
     try:
         parts, console = _opencode_rows(env, Path(env.get("HOME") or Path.home()))
         if console:
             _console_leaves_go_alone(env, parts, True)
-    except Unclear:
-        pass                          # ``current`` says why
+    except Exception:                 # nor may it end the tick; ``current`` says why
+        pass
 
 
 def _console_leaves_go_alone(env, parts: list[str], may_ask: bool) -> None:
@@ -421,6 +424,8 @@ def _ask_opencode(env) -> str:
         return "OpenCode did not say what the console account configures"
     for info in documents:
         for key in ("provider", "providers"):
+            if not isinstance(info.get(key) or {}, dict):
+                return "OpenCode's answer about the console account cannot be read"
             if "opencode-go" in (info.get(key) or {}):
                 return ("the OpenCode Console configures opencode-go, so its account would be used; to have "
                         "such work resumed, the Console would have to stop configuring opencode-go, or the "

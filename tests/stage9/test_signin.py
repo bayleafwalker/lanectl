@@ -154,6 +154,15 @@ def test_a_console_that_takes_over_go_or_says_nothing_stops_it(home, monkeypatch
     assert not list(Path(tempfile.gettempdir()).glob("lanectl-ask-*"))
 
 
+@pytest.mark.parametrize("info", [{"providers": 5}, {"providers": "other"}, {"providers": ["x"]}, "not an object"])
+def test_a_malformed_answer_is_no_answer_and_never_ends_the_tick(home, info):
+    env = {"HOME": str(home[0]), **console(home[0], info)}
+    write_rows(home[0], go_row(), console_row())
+    signin.ask(env)                                     # returns, whatever came back
+    with signin.no_asking():
+        assert "refused" in check(home, **env)
+
+
 def test_a_console_account_without_a_go_key_stops_it(home):
     write_rows(home[0], console_row())
     assert "no active opencode-go" in check(home)["refused"]
