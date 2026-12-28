@@ -1,13 +1,17 @@
 """The OpenCode sign-in check, on an invented home: what is trusted and what stops a start."""
 import json
 import os
+import signal
 import sqlite3
 import subprocess
 import sys
+import tempfile
+import time
+from pathlib import Path
 
 import pytest
 
-from lanectl import signin
+from lanectl import reap, signin
 
 
 @pytest.fixture
@@ -18,6 +22,8 @@ def home(tmp_path, monkeypatch):
                                   "--allow-empty"]):
         subprocess.run(["git", "-C", repo, *args], check=True)
     monkeypatch.setattr(signin, "OPENCODE_MANAGED", str(tmp_path / "none"))
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))      # the private server's folders
+    signin.forget()
     folder = tmp_path / "home"
     (folder / ".local/share/opencode").mkdir(parents=True)
     write_key(folder, "invented-key-1")
@@ -56,6 +62,8 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
     def do_GET(self):
+        with open(os.path.join(os.path.dirname(sys.argv[0]), "asked"), "a") as fh:
+            fh.write("asked\\n")
         with open(os.path.join(os.path.dirname(sys.argv[0]), "console.json"), "rb") as fh:
             body = fh.read()
         self.send_response(200); self.send_header("content-length", str(len(body))); self.end_headers()
@@ -143,8 +151,90 @@ def test_a_console_that_takes_over_go_or_says_nothing_stops_it(home, monkeypatch
     monkeypatch.setattr(signin, "ASK_S", 3)
     write_rows(home[0], go_row(), console_row())
     assert why in check(home, **console(home[0], info))["refused"]
+    assert not list(Path(tempfile.gettempdir()).glob("lanectl-ask-*"))
 
 
 def test_a_console_account_without_a_go_key_stops_it(home):
     write_rows(home[0], console_row())
     assert "no active opencode-go" in check(home)["refused"]
+
+
+def asked(folder) -> int:
+    log = folder / "bin/asked"
+    return len(log.read_text().splitlines()) if log.exists() else 0
+
+
+def test_it_is_asked_once_per_tick_and_never_while_the_log_is_locked(home, monkeypatch):
+    env = console(home[0], {})
+    write_rows(home[0], go_row(), console_row())
+    with signin.no_asking():
+        assert check(home, **env)["refused"] == signin.NOT_ASKED and asked(home[0]) == 0
+    signin.ask({"HOME": str(home[0]), **env})
+    with signin.no_asking():
+        assert "account" in check(home, **env)
+    assert "account" in check(home, **env) and asked(home[0]) == 1
+    monkeypatch.setattr(signin, "ANSWER_S", 0)                  # an answer of an earlier look
+    time.sleep(0.01)
+    with signin.no_asking():
+        assert check(home, **env)["refused"] == signin.NOT_ASKED
+    signin.forget()
+    monkeypatch.setattr(signin, "ANSWER_S", 60)
+    with signin.no_asking():
+        assert check(home, **env)["refused"] == signin.NOT_ASKED
+
+
+#: A process that asks an OpenCode which never answers.
+ASKER = """
+import sys, tempfile
+from lanectl import signin
+tempfile.tempdir = sys.argv[1]
+signin.ask({"HOME": sys.argv[2], "PATH": sys.argv[3]})
+print("came back")
+"""
+
+
+def waiting_asker(home, tmp_path):
+    env = console(home[0], None)
+    write_rows(home[0], go_row(), console_row())
+    child = subprocess.Popen([sys.executable, "-c", ASKER, str(tmp_path), str(home[0]), env["PATH"]],
+                             stdout=subprocess.PIPE, text=True)
+    for _ in range(200):
+        folders = list(tmp_path.glob("lanectl-ask-*"))
+        if asked(home[0]) and folders:
+            owner = json.loads((folders[0] / "owner.json").read_text())
+            return child, folders[0], owner["server"]
+        time.sleep(0.05)
+    child.kill()
+    raise AssertionError("never asked")
+
+
+def gone(server) -> bool:
+    for _ in range(100):
+        stat = Path(f"/proc/{server['pid']}/stat")
+        if not stat.exists() or stat.read_text().rsplit(")", 1)[1].split()[0] == "Z":
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def test_sigterm_ends_the_server_and_removes_its_folder(home, tmp_path):
+    child, folder, server = waiting_asker(home, tmp_path)
+    child.terminate()
+    out, _ = child.communicate(timeout=10)
+    assert child.returncode == -signal.SIGTERM and "came back" not in out
+    assert gone(server) and not folder.exists()
+
+
+def test_what_a_killed_lanectl_left_is_cleared_at_the_next_start_and_nothing_else(home, tmp_path):
+    child, folder, server = waiting_asker(home, tmp_path)
+    child.kill()
+    child.wait(timeout=10)
+    assert folder.exists() and reap.process_identity(server["pid"]) == server
+    other = tmp_path / "lanectl-ask-unmarked"
+    other.mkdir()
+    living = tmp_path / "lanectl-ask-living"
+    living.mkdir()
+    (living / "owner.json").write_text(json.dumps({"lanectl": "ask", "owner": reap.process_identity()}))
+    signin.sweep()
+    assert not folder.exists() and gone(server)
+    assert other.exists() and living.exists()

@@ -500,6 +500,11 @@ def managed(name: str, document: dict):
     ("sets forceLoginMethod", lambda m: managed("managed-settings.d/a.json", {"forceLoginMethod": "console"})),
     ("CLAUDE_CONFIG_DIR is set in settings.json",
      lambda m: settings(".claude/settings.json", {"env": {"CLAUDE_CONFIG_DIR": "/elsewhere"}})),
+    ("ANTHROPIC_BASE_URL is set in settings.json; apiKeyHelper is set in settings.local.json",
+     lambda m: (settings(".claude/settings.json", {"env": {"ANTHROPIC_BASE_URL": SECRET}}),
+                settings(".claude/settings.local.json", {"apiKeyHelper": SECRET}))),
+    ("model or limit setting changed",
+     lambda m: settings(".claude/settings.json", {"env": {"CLAUDE_CODE_SUBAGENT_MODEL": "claude-other"}})),
     ("holds active_config", lambda m: settings(".config/anthropic/active_config", {})),
     ("remote-settings.json sets env", lambda m: settings(".claude/remote-settings.json", {"env": {"A": "1"}})),
     ("ANTHROPIC_BASE_URL", lambda m: m.setenv("ANTHROPIC_BASE_URL", SECRET)),
@@ -733,9 +738,34 @@ def test_check_says_whether_a_resume_could_start(world, monkeypatch, capsys):
     assert command(log, "check") == 1                        # no OpenCode sign-in in this home
     out = capsys.readouterr().out
     assert "claude: sign-in can be told" in out and "opencode-go: no OpenCode sign-in database" in out
-    assert "sandbox: starts" in out and "seen, local and remotes" in out
+    assert "sandbox: starts" in out and "main: local; no remote" in out
     monkeypatch.setenv("ANTHROPIC_API_KEY", SECRET)
     assert command(log, "check") == 1
     out = capsys.readouterr().out
     assert "claude: ANTHROPIC_API_KEY is set in the environment" in out and SECRET not in out
     assert log.read() == before
+
+
+def test_model_settings_that_stay_as_they_were_do_not_stop_it(world):
+    log, clock, _ = world
+    settings(".claude/settings.json", {"env": {
+        "CLAUDE_CODE_SUBAGENT_MODEL": "claude-a", "CLAUDE_CODE_MAX_OUTPUT_TOKENS": "9000",
+        "CLAUDE_STREAM_IDLE_TIMEOUT_MS": "9000", "CLAUDE_CODE_NO_FLICKER": "1"}})
+    stop(log)
+    clock.now += 2 * HOUR
+    assert "-> candidate" in run(log)[-1]
+
+
+def test_check_neither_fetches_nor_writes(world, estate, tmp_path, capsys):
+    repo = estate[0]
+    log, _, _ = world
+    subprocess.run(["git", "-C", repo, "remote", "add", "origin", str(tmp_path / "not-there")], check=True)
+
+    def everything():
+        return {str(p): p.stat().st_mtime_ns for p in Path(repo, ".git").rglob("*")}
+
+    before = everything()
+    command(log, "check")
+    out = capsys.readouterr().out
+    assert "main: not fetched now, never fetched since the clone; nothing known from origin" in out
+    assert everything() == before

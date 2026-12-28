@@ -305,7 +305,7 @@ def _sign_in(ctx: Context, wait: dict) -> str | None:
     if "refused" in now:
         return f"not starting: {now['refused']}"
     if now != wait["signin"] or allowance.account_label() != wait["account"]:
-        return "not starting: a different account is signed in"
+        return "not starting: a different account is signed in, or a model or limit setting changed"
     return None
 
 
@@ -315,7 +315,8 @@ def _readings(wait: dict) -> list[dict]:
             for r in doc["records"]]
 
 
-def assess(ctx: Context, wait: dict, others: list[dict], now: float) -> tuple[str, str, float | None]:
+def assess(ctx: Context, wait: dict, others: list[dict], now: float,
+           *, shown: bool = False) -> tuple[str, str, float | None]:
     """``(state, why, until)`` of one entry. ``until`` is None when it is not known."""
     after = wait.get("after")
     if after is not None:
@@ -365,7 +366,8 @@ def assess(ctx: Context, wait: dict, others: list[dict], now: float) -> tuple[st
             return WAITING, f"{provider} usage limit{note}", reset
     if now < stopped + MIN_WAIT_S:
         return WAITING, f"{provider} usage limit; too soon after the stop", stopped + MIN_WAIT_S
-    if refused := _sign_in(ctx, wait):
+    refused = _sign_in(ctx, wait)
+    if refused and not (shown and signin.NOT_ASKED in refused):
         return WAITING, refused, reset
     return DUE, "allowance has room" if early else f"{provider} reset has passed", reset
 
@@ -388,11 +390,16 @@ def _row(release, attempt, state, why, **more) -> dict:
 
 
 def entries(log, events: list[dict], now: float) -> list[dict]:
+    with signin.no_asking():     # showing what waits never starts OpenCode
+        return _entries(log, events, now)
+
+
+def _entries(log, events: list[dict], now: float) -> list[dict]:
     state = _state(log, events)
     rows = []
     ctx = Context(events) if state.waits else None
     for wait in state.waits:
-        status, why, until = assess(ctx, wait, state.waits, now)
+        status, why, until = assess(ctx, wait, state.waits, now, shown=True)
         rows.append(_row(wait["item_id"], wait["attempt_id"], status, why, since=wait["stopped_at"],
                          until=until, zone_assumed=wait["zone_assumed"],
                          permitted=wait["permit"] is not None and not wait["cancelled"],
@@ -518,9 +525,32 @@ def _done_check(rel, lane, repo) -> tuple[str, str, str]:
     return "start", "", local
 
 
-def check(lane_name: str) -> list[tuple[bool, str]]:
-    """Whether a resume could start from this environment now, needing no limit to have happened."""
-    from . import runner
+def _main_seen(repo) -> tuple[str, str]:
+    """``(local main, how old what is known of it is)``; nothing is fetched."""
+    def git(*args):
+        done = subprocess.run(["git", "-C", str(repo.path), *args], capture_output=True, text=True,
+                              stdin=subprocess.DEVNULL, timeout=60)
+        return done.returncode, done.stdout.strip()
+
+    code, head = git("rev-parse", "--verify", f"refs/heads/{repo.main}")
+    if code:
+        return "", f"cannot find {repo.main}"
+    remotes = git("remote")[1].split()
+    if not remotes:
+        return head, "local; no remote"
+    missing = [r for r in remotes if git("rev-parse", "--verify", f"refs/remotes/{r}/{repo.main}")[0]]
+    fetched = Path(git("rev-parse", "--path-format=absolute", "--git-common-dir")[1]) / "FETCH_HEAD"
+    age = (f"last fetch {max(0, int((time.time() - fetched.stat().st_mtime) // 60))} min ago"
+           if fetched.is_file() else "never fetched since the clone")
+    return head, f"not fetched now, {age}" + (f"; nothing known from {', '.join(missing)}" if missing else "")
+
+
+def check(lane_name: str, *, asking: bool = False) -> list[tuple[bool | None, str]]:
+    """Whether a resume could start from this environment now, needing no limit to have happened.
+
+    Nothing is fetched or written. Only ``asking`` starts OpenCode to question the console.
+    ``None`` marks what cannot be known without that.
+    """
     from . import sandbox as sandboxing
     from .config import load_lane, load_repos
 
@@ -538,21 +568,26 @@ def check(lane_name: str) -> list[tuple[bool, str]]:
             started = False
     found.append((started, f"lane {lane_name} sandbox: " + ("starts" if started else "does not start, so "
                                                          "the done check cannot run")))
+    signin.forget()
     for name, repo in sorted(load_repos().items()):
         if repo.train_isolation == "appservice":
             found.append((False, f"{name}: no resume, its acceptance cannot be run here"))
             continue
         try:
-            tips, _, why = _main_tips(repo)
+            head, seen = _main_seen(repo)
         except (OSError, subprocess.SubprocessError) as exc:
-            tips, why = [], f"cannot read the repository ({type(exc).__name__})"
-        found.append((not why, f"{name} main: {why or 'seen, local and remotes'}"))
-        if not tips:
+            head, seen = "", f"cannot read the repository ({type(exc).__name__})"
+        found.append((bool(head), f"{name} main: {seen}"))
+        if not head:
             continue
         for tool, provider in (("claude", "anthropic"), ("opencode-go", "opencode")):
-            sign_in = signin.current(provider, repo.path, tips[0])
-            found.append(("account" in sign_in,
-                          f"{name} {tool}: {'sign-in can be told' if 'account' in sign_in else sign_in['refused']}"))
+            sign_in = signin.current(provider, repo.path, head, may_ask=asking)
+            refused = sign_in.get("refused", "")
+            if refused == signin.NOT_ASKED:
+                found.append((None, f"{name} {tool}: depends on the OpenCode Console's answer at the start "
+                                    "(--ask gets it now)"))
+            else:
+                found.append((not refused, f"{name} {tool}: {refused or 'sign-in can be told'}"))
     found.append((True, "codex: not covered, a Codex limit is an ordinary failure"))
     return found
 
@@ -636,7 +671,8 @@ def claim_next(log, lane_name: str, *, now: float | None = None, hold: dict | No
     if not isinstance(log, EventLog) or not _state(log).waits:
         return None          # nothing was ever stopped here: leave the log as it is
     now = clock() if now is None else now
-    with log.locked():
+    _ask_ahead(log)          # OpenCode is asked here, never while the log is locked
+    with signin.no_asking(), log.locked():
         ctx = Context(log.read())
         runner.sync_releases(log, list(ctx.releases.values()))
         ctx.events = log.read()
@@ -659,7 +695,8 @@ def claim_next(log, lane_name: str, *, now: float | None = None, hold: dict | No
             continue
         rel, lane, repo = ctx.current(item, lane_name)
         verdict, why, main = _done_check(rel, lane, repo)
-        with log.locked():
+        _ask_ahead(log)          # the tests may have run long: the answer must be a fresh one
+        with signin.no_asking(), log.locked():
             ctx = Context(log.read())
             records = _records(log)
             state = project(ctx.events, records)
@@ -727,9 +764,15 @@ def claim_next(log, lane_name: str, *, now: float | None = None, hold: dict | No
     return None
 
 
+def _ask_ahead(log) -> None:
+    if any(w["provider"] == "opencode" for w in _state(log).waits):
+        signin.ask()
+
+
 def launch(log, release: str, attempt_id: str, claim: dict) -> str | None:
     """Last look before the provider is asked: record the start, or say why not."""
-    with log.locked():
+    _ask_ahead(log)
+    with signin.no_asking(), log.locked():
         events = log.read()
         state = project(events, _records(log))
         if max(state.cancelled.get(release, -1), state.cancelled.get(None, -1)) > state.claimed[attempt_id]:
@@ -746,6 +789,8 @@ def run(log, lane_name: str = "implement", *, adapter_fn=None) -> list[str]:
     from . import runner
 
     lines, hold = [], {}
+    signin.forget()          # one tick, one answer from OpenCode
+    signin.sweep()
     while claimed := claim_next(log, lane_name, hold=hold):
         claim, wait = claimed
         lines.append(f"continuing {wait['attempt_id']} as {claim.attempt_id} -> {claim.model}")
@@ -786,6 +831,8 @@ def register(sub) -> dict:
     p.add_argument("--lane", default="implement", help="lane for allow and run (default implement)")
     p.add_argument("--all", action="store_true",
                    help="cancel: withdraw everything; list: also continued, cancelled and taken-over work")
+    p.add_argument("--ask", action="store_true",
+                   help="check: also start OpenCode to ask what a Console account configures")
     p.add_argument("--json", action="store_true", help=f'one object (schema "{SCHEMA}")')
     return {"resume": _cmd}
 
@@ -857,9 +904,9 @@ def _cmd(args, log) -> int:
     if args.action != "list" and not isinstance(log, EventLog):
         raise render.CliError("resume works only with the local event log", code=5, slug="resume_backend")
     if args.action == "check":
-        found = check(args.lane)
+        found = check(args.lane, asking=getattr(args, "ask", False))
         for ok, line in found:
-            print(f"{'ok' if ok else 'NO':3} {line}")
+            print(f"{ {True: 'ok', False: 'NO', None: '?'}[ok]:3} {line}")
         print("This is the environment of this shell; a timer may have another.")
         return 0 if all(ok for ok, _ in found) else 1
     if args.action == "run":
