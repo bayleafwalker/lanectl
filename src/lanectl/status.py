@@ -85,9 +85,9 @@ def build(log, now: datetime | None = None) -> dict:
            "waiting": waiting,
            "metrics": runner.metrics(events)}
     items = project_items(events)
-    landing = {n["id"]: runner.landing_step(events, items[n["id"]].attempts[-1]["attempt_id"])
-               for n in needs if n["state"] == "in-train"}
-    doc["next"] = _next(doc, landing)
+    step = runner.landing_step(events, [items[n["id"]].attempts[-1]["attempt_id"]
+                                        for n in needs if n["state"] == "in-train"])
+    doc["next"] = _next(doc, step)
     return doc
 
 
@@ -96,14 +96,13 @@ def _lanes(events: list[dict]) -> list[dict]:
     return lanes.rows(events)
 
 
-def _next(doc: dict, landing: dict[str, str] | None = None) -> list[str]:
+def _next(doc: dict, step: str | None = None) -> list[str]:
     out = []
     by_state: dict[str, dict] = {}
     for n in doc["needs_you"]:
         by_state.setdefault(n["state"], n)   # the first row of each state, in log order
     rebuild = None
     if "in-train" in by_state:
-        step = next((s for n in doc["needs_you"] if (s := (landing or {}).get(n["id"]))), None)
         if step:
             out.append(f"lanectl {step}")
         else:   # no train of it can land: build one

@@ -370,8 +370,7 @@ def _dispatch(a, handlers) -> int:
             print(f"{c['repo']:14} {c['attempt_id']:40} {c['branch']}  {c['title']}")
         if rows:
             events = log.read()
-            step = next((s for c in rows if (s := runner.landing_step(events, c["attempt_id"]))),
-                        f"train {rows[0]['repo']}")
+            step = runner.landing_step(events, [c["attempt_id"] for c in rows]) or f"train {rows[0]['repo']}"
             print(f"{len(rows)} candidate(s)\nnext: lanectl {step}")
         else:
             print("No candidates.\nnext: lanectl status")

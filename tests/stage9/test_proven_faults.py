@@ -2,13 +2,14 @@
 import os
 import shutil
 import subprocess
+import threading
 import time
 from pathlib import Path
 
 import pytest
 
 from lanectl import cli, integrator, runner
-from lanectl.events import project_items
+from lanectl.events import EventLog, project_items
 from tests.seed import test_end_to_end as seed
 
 estate = seed.estate
@@ -224,3 +225,57 @@ def test_a_release_folder_that_cannot_be_read_is_named(estate, tmp_path, capsys)
             assert f"skipping unreadable release {folder}" in capsys.readouterr().err
     finally:
         folder.chmod(0o755)
+
+
+def test_stale_trains_cost_no_git_checks_and_each_train_is_checked_once(estate, monkeypatch, capsys):
+    repo, log, train = _built(estate, "aa", "bb")
+    built = [e["data"] for e in log.read() if e["type"] == "train.built"][-1]
+    for n in range(3):   # passed trains from a main that is gone
+        log.append("train.built", dict(built, train_id=f"old{n}", base_sha="0" * 40, checked_sha="1" * 40))
+    checked = []
+    real = runner.landing_refusal
+    monkeypatch.setattr(runner, "landing_refusal",
+                        lambda events, t, **kw: checked.append(t["train_id"]) or real(events, t, **kw))
+    capsys.readouterr()
+    for cmd in ("status", "candidates"):
+        checked.clear()
+        assert f"next: lanectl land {train}" in _next(capsys, cmd)
+        assert checked == [train]
+    (repo / "src" / "calc.py").write_text("edited\n")   # on main: no train can land
+    for cmd in ("status", "candidates"):
+        checked.clear()
+        assert "next: lanectl train target" in _next(capsys, cmd)
+        assert not checked
+
+
+def test_an_overview_does_not_let_git_take_optional_locks(estate, monkeypatch, capsys):
+    _built(estate, "aa")
+    calls = []
+    real = runner.git
+    monkeypatch.setattr(runner, "git", lambda path, *args, **kw: calls.append(args) or real(path, *args, **kw))
+    for cmd in ("status", "candidates"):
+        calls.clear()
+        _next(capsys, cmd)
+        status = [a for a in calls if "status" in a]
+        assert status and all(a[0] == "--no-optional-locks" for a in status)
+
+
+def test_a_rejection_waits_for_a_landing_under_way(estate, monkeypatch):
+    repo, log, train = _built(estate, "aa")
+    real, said, threads = runner.git, [], []
+
+    def git(path, *args, **kw):
+        if args[:1] == ("merge",) or args[:1] == ("update-ref",):   # checked, not yet moved
+            thread = threading.Thread(target=lambda: said.append(
+                runner.integrator_reject(EventLog(log.path), "aa-a1", "too late")))
+            thread.start()
+            threads.append(thread)
+            thread.join(0.5)
+            assert thread.is_alive(), "the rejection went in between the check and the merge"
+        return real(path, *args, **kw)
+
+    monkeypatch.setattr(runner, "git", git)
+    assert runner.land(log, train).startswith("landed")
+    threads[0].join(10)
+    assert said == ["aa-a1: landed while this waited; nothing rejected"]
+    assert project_items(log.read())["aa"].state == "landed"

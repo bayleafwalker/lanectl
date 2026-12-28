@@ -1351,23 +1351,39 @@ def _owner_release(events: list[dict], train: dict):
     return release
 
 
-def _dropped_members(events: list[dict], train: dict) -> str | None:
-    """Why the train holds work that is no longer accepted."""
-    landed = {e["data"]["attempt_id"] for e in events
-              if e["type"] == "item.landed" and e["data"]["train_id"] == train["train_id"]}
+def _accepted_work(events: list[dict]):
+    """``attempt id -> still accepted`` for the log and the backlog as they are now."""
     views = {a["attempt_id"]: v for v in project_items(events).values() for a in v.attempts}
     releases = {r.id: r for r in load_releases()}
-    gone = []
-    for aid in train["attempts"]:
+
+    def accepted(aid: str) -> bool:
         v = views.get(aid)
-        if aid not in landed and (v is None or v.state in ("ready", "requeued", "rejected", "parked")
-                                  or v.attempts[-1]["attempt_id"] != aid
-                                  or v.item_id not in releases or releases[v.item_id].draft):
-            gone.append(aid)
+        return (v is not None and v.state not in ("ready", "requeued", "rejected", "parked")
+                and v.attempts[-1]["attempt_id"] == aid
+                and v.item_id in releases and not releases[v.item_id].draft)
+    return accepted
+
+
+def _landed_attempts(events: list[dict], train_id: str) -> set[str]:
+    return {e["data"]["attempt_id"] for e in events
+            if e["type"] == "item.landed" and e["data"]["train_id"] == train_id}
+
+
+def _dropped_members(events: list[dict], train: dict) -> str | None:
+    """Why the train holds work that is no longer accepted."""
+    landed, accepted = _landed_attempts(events, train["train_id"]), _accepted_work(events)
+    gone = [aid for aid in train["attempts"] if aid not in landed and not accepted(aid)]
     if gone:
         return (f"{train['train_id']}: {', '.join(gone)} rejected, requeued or withdrawn since it was "
                 "built; rebuild the train without it")
     return None
+
+
+def _dirty_main(repo) -> bool:
+    """Whether the checkout sits on main with tracked changes, so landing cannot move it."""
+    return bool(git(repo.path, "branch", "--show-current", check=False) == repo.main
+                and git(repo.path, "--no-optional-locks", "status", "--porcelain",
+                        "--untracked-files=no", check=False))
 
 
 def landing_refusal(events: list[dict], train: dict, *, owner: bool = False) -> str | None:
@@ -1415,8 +1431,7 @@ def landing_refusal(events: list[dict], train: dict, *, owner: bool = False) -> 
         return f"{repo.main} moved since {train_id} was built; rebuild the train"
     if _coordinated(repo.name) and not owner and getattr(_owner_context, "guard", None) is None:
         return f"{train_id}: owner lease required before coordinated landing"
-    if (git(repo.path, "branch", "--show-current", check=False) == repo.main
-            and git(repo.path, "status", "--porcelain", "--untracked-files=no", check=False)):
+    if _dirty_main(repo):
         return f"{repo.path} has tracked changes on {repo.main}; refusing to land"
     if repo.deploy is not None:   # last: a deploy is worth running only if nothing else refuses
         deployed = deploy.live(events).get(train_id)
@@ -1428,24 +1443,49 @@ def landing_refusal(events: list[dict], train: dict, *, owner: bool = False) -> 
     return None
 
 
-def _passed_trains(events: list[dict], attempt_id: str):
-    """Trains holding this attempt whose latest build passed, newest first."""
+def _passed_trains(events: list[dict], attempt_ids: set[str]):
+    """Trains holding one of these attempts whose latest build passed, newest first, each once."""
     seen = set()
     for e in reversed(events):
         if e["type"] == "train.built" and e["data"]["train_id"] not in seen:
             seen.add(e["data"]["train_id"])
-            if e["data"]["passed"] and attempt_id in e["data"]["attempts"]:
+            if e["data"]["passed"] and attempt_ids.intersection(e["data"]["attempts"]):
                 yield e["data"]
 
 
-def landing_step(events: list[dict], attempt_id: str) -> str | None:
-    """The command that carries a passed train of this attempt towards main, or None."""
-    for train in _passed_trains(events, attempt_id):
-        train_id = train["train_id"]
+def landing_step(events: list[dict], attempt_ids) -> str | None:
+    """The command that carries a passed train of these attempts towards main, or None.
+
+    Most old trains are stale for a reason that is cheap to see once (a member
+    dropped, main moved, a dirty checkout), so only the others get the full check.
+    """
+    trains = list(_passed_trains(events, set(attempt_ids)))
+    if not trains:
+        return None
+    try:
+        accepted, repos = _accepted_work(events), load_repos()
+    except Exception:   # an overview must still answer; `land` itself says what is wrong
+        return None
+    landed, mains, dirty = {}, {}, {}
+    for e in events:
+        if e["type"] == "item.landed":
+            landed.setdefault(e["data"]["train_id"], set()).add(e["data"]["attempt_id"])
+    for train in trains:
+        train_id, repo = train["train_id"], repos.get(train["repo"])
+        if repo is None or not all(a in landed.get(train_id, ()) or accepted(a) for a in train["attempts"]):
+            continue
         try:
+            if repo.name not in mains:
+                mains[repo.name] = git(repo.path, "rev-parse", repo.main, check=False)
+                dirty[repo.name] = _dirty_main(repo)
+            if dirty[repo.name]:
+                continue
+            checked = train.get("checked_sha")
+            if checked and mains[repo.name] not in (train["base_sha"], checked):
+                continue
             owner = _coordinated(train["repo"]) and len(train["attempts"]) == 1
             refused = landing_refusal(events, train, owner=owner)
-        except Exception:   # an overview must still answer; `land` itself says what is wrong
+        except Exception:
             continue
         if refused is None:
             return f"land {train_id}" + (" --resume-owner" if owner else "")
@@ -1625,6 +1665,17 @@ def review_progress(log: EventLog, attempt_id: str, judgment: str, progress: str
 
 
 def integrator_reject(log: EventLog, attempt_id: str, reason: str, park: bool = False) -> str:
+    def landed() -> bool:
+        return any(e["type"] == "item.landed" and e["data"]["attempt_id"] == attempt_id for e in log.read())
+
+    before = landed()   # withdrawing after a landing stays possible, e.g. while it is published
+    with log.locked():   # land holds it from its check to the merge
+        if not before and landed():
+            return f"{attempt_id}: landed while this waited; nothing rejected"
+        return _integrator_reject(log, attempt_id, reason, park)
+
+
+def _integrator_reject(log: EventLog, attempt_id: str, reason: str, park: bool) -> str:
     items = project_items(log.read())
     v = next((v for v in items.values() if any(a["attempt_id"] == attempt_id for a in v.attempts)), None)
     if v is None:
