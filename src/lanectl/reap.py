@@ -17,7 +17,7 @@ import subprocess
 from pathlib import Path
 
 from . import decisions, delivery_policy, runner
-from .config import load_lane, load_releases
+from .config import load_lane, load_releases, unreadable_releases
 from .events import EventLog, ItemView, project_items
 from .gates import decision
 
@@ -124,6 +124,9 @@ def select(events: list[dict], now: datetime, older_than_s: float, claim_filter=
         binding = delivery_policy.claim_binding(events, e["item_id"], e["data"])
         if binding is not None:
             abandoned.append((e, binding))
+    if undecided and unreadable_releases():   # decide these once their release can be read
+        known = {rel.id for rel in load_releases()}
+        undecided = [(e, iid) for e, iid in undecided if iid in known]
     return undecided, abandoned
 
 

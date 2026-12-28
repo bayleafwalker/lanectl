@@ -102,6 +102,7 @@ def test_doctor_collapses_repeats_and_summarises():
 
 def test_reject_dry_run_changes_nothing_and_acts_without_it(estate, capsys):
     log = _seed(estate)
+    log.append("item.claimed", {"attempt_id": "x-a1", "lane": "implement", "model": "m", "worker": "w"}, item_id="xx")
     before = len(log.read())
     assert cli.main(["reject", "x-a1", "why", "--dry-run"]) == 0
     assert "would requeue" in capsys.readouterr().out and len(log.read()) == before

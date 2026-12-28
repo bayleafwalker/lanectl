@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import sys
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
@@ -260,6 +261,28 @@ def load_release(release_dir: Path) -> WorkRelease:
         raise ContractError(f"{release_dir}: missing {exc}") from exc
 
 
+warned_releases: set[str] = set()   # each unreadable release is named once per command
+
+
+def _scan_releases(root: Path | None) -> tuple[list[WorkRelease], list[str]]:
+    releases, unreadable = [], []
+    for path in sorted(((root or home()) / "backlog").glob("*/release.toml")):
+        try:
+            releases.append(load_release(path.parent))
+        except Exception as exc:   # one bad file must not hide or stop the others
+            unreadable.append(f"{path}: {exc}")
+    return releases, unreadable
+
+
 def load_releases(root: Path | None = None) -> list[WorkRelease]:
-    base = (root or home()) / "backlog"
-    return [load_release(p.parent) for p in sorted(base.glob("*/release.toml"))]
+    """Every release that can be read; the others are named on stderr and left out."""
+    releases, unreadable = _scan_releases(root)
+    for line in unreadable:
+        if line not in warned_releases:
+            warned_releases.add(line)
+            print(f"warning: skipping unreadable release {line}", file=sys.stderr)
+    return releases
+
+
+def unreadable_releases(root: Path | None = None) -> list[str]:
+    return _scan_releases(root)[1]

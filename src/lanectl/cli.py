@@ -8,7 +8,7 @@ import pkgutil
 import sys
 
 from . import render, runner
-from .config import home
+from .config import home, warned_releases
 from .events import open_log, project_items
 from .render import CliError
 from .status import release_rows
@@ -184,7 +184,10 @@ def _fill_help(parser, path=()) -> None:
 
 
 def _needs_home(cmd: str) -> bool:
-    return cmd in {"status", "ready", "candidates", "backlog", "lanes", "run", "resume"}
+    # Without this a wrong home gives an empty answer or a traceback from these.
+    return cmd in {"status", "ready", "candidates", "backlog", "lanes", "run", "resume",
+                   "events", "report", "view", "reap", "train", "learn", "work", "plan-landing",
+                   "integrate", "deploy"}
 
 
 def _check_home() -> None:
@@ -224,9 +227,12 @@ def _landed(result: str) -> tuple[int, str]:
     return (0 if result.startswith("landed") else 5), result   # "landed [...] (already recorded)" is a landing
 
 
+def _known_attempt(log, attempt_id: str) -> bool:
+    return any(x["attempt_id"] == attempt_id for v in project_items(log.read()).values() for x in v.attempts)
+
+
 def _reject(log, attempt_id: str, reason: str, park: bool) -> tuple[int, str]:
-    if not any(x["attempt_id"] == attempt_id for v in project_items(log.read()).values()
-               for x in v.attempts):
+    if not _known_attempt(log, attempt_id):
         return 3, f"unknown attempt {attempt_id}; list them with `lanectl candidates`"
     result = runner.integrator_reject(log, attempt_id, reason, park)
     return (0 if result.endswith((": parked", ": requeued")) else 5), result
@@ -291,6 +297,7 @@ def _build_parser():
 
 
 def main(argv: list[str] | None = None) -> int:
+    warned_releases.clear()
     parser, sub, handlers = _build_parser()
     a = parser.parse_args(argv)
     if a.no_color:
@@ -362,7 +369,10 @@ def _dispatch(a, handlers) -> int:
         for c in rows:
             print(f"{c['repo']:14} {c['attempt_id']:40} {c['branch']}  {c['title']}")
         if rows:
-            print(f"{len(rows)} candidate(s)\nnext: lanectl train {rows[0]['repo']}")
+            events = log.read()
+            train = next((t for c in rows if (t := runner.passed_train(events, c["attempt_id"]))), None)
+            step = f"land {train}" if train else f"train {rows[0]['repo']}"
+            print(f"{len(rows)} candidate(s)\nnext: lanectl {step}")
         else:
             print("No candidates.\nnext: lanectl status")
         return 0
@@ -379,6 +389,9 @@ def _dispatch(a, handlers) -> int:
         plan = f"land train {a.train_id}: fast-forward {tb['repo']} main with attempts {tb['attempts']}"
         if a.publish:
             plan += "; publish through canonical CI and report the Work outcome"
+        if a.dry_run and (refused := runner.landing_refusal(log.read(), tb)):
+            print(f"{render.sym(render.FAILED)} {refused}\nnext: lanectl status")
+            return 5
         return _effect(a, f"Land train {a.train_id} on main", plan,
                        lambda: _landed(runner.land(log, a.train_id, resume_owner=a.resume_owner,
                                                    publish=a.publish)))
@@ -389,6 +402,8 @@ def _dispatch(a, handlers) -> int:
         print(runner.review_progress(log, a.attempt_id, a.judgment, a.progress, a.remaining, a.reason))
         return 0
     if a.cmd == "reject":
+        if a.dry_run and not _known_attempt(log, a.attempt_id):
+            raise _not_found("attempt", a.attempt_id, "lanectl candidates   # lists the attempt ids")
         verb = "park" if a.park else "requeue"
         return _effect(a, f"Reject {a.attempt_id} ({verb})",
                        f"{verb} attempt {a.attempt_id}: {a.reason}",

@@ -22,7 +22,7 @@ from pathlib import Path
 
 from . import (adapters, capacity, decisions, delivery_policy, limits, resume, deploy, evaluator, fenced_train, gatejobs,
                report, sandbox as sandboxing, work)
-from .config import RepoSpec, load_lane, load_releases, load_repos, match
+from .config import RepoSpec, load_lane, load_releases, load_repos, match, unreadable_releases
 from .contracts import LaneRevision, WorkRelease
 from .events import EventLog, ItemView, project_items, state_dir
 from .gates import decision, diffpolicy, failonbase, repair
@@ -1340,6 +1340,34 @@ def repair_refusal(train_id: str, violations: list[str]) -> str:
             "Reject the attempt back to a worker, or leave the change to the user.")
 
 
+def landing_refusal(events: list[dict], train: dict) -> str | None:
+    """Why this train cannot land, as far as the log and backlog say; ``land --dry-run`` asks too."""
+    train_id = train["train_id"]
+    landed = {e["data"]["attempt_id"] for e in events
+              if e["type"] == "item.landed" and e["data"]["train_id"] == train_id}
+    if train["attempts"] and set(train["attempts"]) <= landed:
+        return None
+    if not train.get("passed"):
+        return f"{train_id}: failed train; rebuild and pass its checks before landing"
+    if unreadable := unreadable_releases():
+        known = {r.id for r in load_releases()}
+        items = {a["attempt_id"]: v.item_id for v in project_items(events).values() for a in v.attempts}
+        if any(items.get(a) not in known for a in train["attempts"]):
+            return f"{train_id}: cannot read a release in this train; fix {'; '.join(unreadable)}"
+    return None
+
+
+def passed_train(events: list[dict], attempt_id: str) -> str | None:
+    """The newest train holding this attempt whose latest build passed."""
+    seen = set()
+    for e in reversed(events):
+        if e["type"] == "train.built" and e["data"]["train_id"] not in seen:
+            seen.add(e["data"]["train_id"])
+            if e["data"]["passed"] and attempt_id in e["data"]["attempts"]:
+                return e["data"]["train_id"]
+    return None
+
+
 @_serialized_landing
 def land(log: EventLog, train_id: str) -> str:
     """Judgment-plane action: fast-forward main to the train. Integrator fix commits
@@ -1353,8 +1381,8 @@ def land(log: EventLog, train_id: str) -> str:
                 if e["type"] == "item.landed" and e["data"]["train_id"] == train_id}
     if d["attempts"] and set(d["attempts"]) <= recorded:
         return f"landed {d['attempts']} (already recorded); use work reconcile for pending completion"
-    if not d.get("passed"):
-        return f"{train_id}: failed train; rebuild and pass its checks before landing"
+    if refused := landing_refusal(events, d):
+        return refused
     repos = load_repos()
     repo = repos[d["repo"]]
     tip = git(repo.path, "rev-parse", f"train/{train_id}")
