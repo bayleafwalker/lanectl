@@ -434,7 +434,8 @@ def _acceptance_passes(rel, lane, repo, tip: str) -> bool:
         roots = [*lane.sandbox.get("readonly", ()), str(state_dir().resolve()), str(home().resolve()),
                  str(Path(repo.path).resolve())]
         box = sandboxing.from_lane(dict(lane.sandbox, readonly=list(dict.fromkeys(roots))),
-                                   (str(checkout.resolve()),), lane.timeout_s + 60)
+                                   (str(checkout.resolve()),), lane.timeout_s + 60,
+                                   attempt_id=folder.name)     # names the unit, so it can be stopped
 
         def code(command: str) -> int:
             child = subprocess.Popen(box.wrap_shell(command, checkout), shell=True, cwd=checkout, env=env,
@@ -463,6 +464,26 @@ def _acceptance_passes(rel, lane, repo, tip: str) -> bool:
         shutil.rmtree(folder, ignore_errors=True)
 
 
+def _main_tips(repo) -> tuple[list[str], str, str]:
+    """``(local and remote heads of main, verdict, why)``; no verdict when all were seen."""
+    def git(*args):
+        return subprocess.run(["git", "-C", str(repo.path), *args], capture_output=True, text=True,
+                              stdin=subprocess.DEVNULL, timeout=60,
+                              env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+
+    head = git("rev-parse", "--verify", f"refs/heads/{repo.main}")
+    if head.returncode:
+        return [], "ask", f"cannot find {repo.main} to see whether the work landed"
+    tips = [head.stdout.strip()]
+    for remote in git("remote").stdout.split():
+        fetched = git("fetch", "-q", "--no-tags", remote, repo.main)
+        head = git("rev-parse", "--verify", "FETCH_HEAD")
+        if fetched.returncode or head.returncode:
+            return tips, "later", f"cannot fetch {repo.main} from {remote} to see whether the work landed"
+        tips.append(head.stdout.strip())
+    return tips, "", ""
+
+
 def _done_check(rel, lane, repo) -> tuple[str, str, str]:
     """Whether the work may have landed by hand: ``(verdict, why, local main)``.
 
@@ -475,17 +496,10 @@ def _done_check(rel, lane, repo) -> tuple[str, str, str]:
 
     local = ""
     try:
-        head = git("rev-parse", "--verify", f"refs/heads/{repo.main}")
-        if head.returncode:
-            return "ask", f"cannot find {repo.main} to see whether the work landed", local
-        local = head.stdout.strip()
-        tips = [local]
-        for remote in git("remote").stdout.split():
-            fetched = git("fetch", "-q", "--no-tags", remote, repo.main)
-            head = git("rev-parse", "--verify", "FETCH_HEAD")
-            if fetched.returncode or head.returncode:
-                return "later", f"cannot fetch {repo.main} from {remote} to see whether the work landed", local
-            tips.append(head.stdout.strip())
+        tips, verdict, why = _main_tips(repo)
+        local = tips[0] if tips else ""
+        if verdict:
+            return verdict, why, local
         tips = list(dict.fromkeys(tips))
         named = re.compile(rf"(?<![\w-]){re.escape(rel.id)}(?:-a\d+)?(?![\w-])")
         for tip in tips:
@@ -502,6 +516,45 @@ def _done_check(rel, lane, repo) -> tuple[str, str, str]:
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
         return "ask", f"cannot tell whether it is already done ({type(exc).__name__})", local
     return "start", "", local
+
+
+def check(lane_name: str) -> list[tuple[bool, str]]:
+    """Whether a resume could start from this environment now, needing no limit to have happened."""
+    from . import runner
+    from . import sandbox as sandboxing
+    from .config import load_lane, load_repos
+
+    lane, found = load_lane(lane_name), []
+    cap, why = _starts_allowed()
+    if not cap:
+        found.append((False, f"no automatic starts: {why}"))
+    with tempfile.TemporaryDirectory(prefix="lanectl-check-") as folder:
+        box = sandboxing.from_lane(lane.sandbox, (folder,), 60, attempt_id=Path(folder).name)
+        try:
+            started = subprocess.run(box.wrap_shell("true", Path(folder)), shell=True, cwd=folder,
+                                     stdin=subprocess.DEVNULL, capture_output=True, timeout=60).returncode == 0
+        except subprocess.TimeoutExpired:
+            box.cancel()
+            started = False
+    found.append((started, f"lane {lane_name} sandbox: " + ("starts" if started else "does not start, so "
+                                                         "the done check cannot run")))
+    for name, repo in sorted(load_repos().items()):
+        if repo.train_isolation == "appservice":
+            found.append((False, f"{name}: no resume, its acceptance cannot be run here"))
+            continue
+        try:
+            tips, _, why = _main_tips(repo)
+        except (OSError, subprocess.SubprocessError) as exc:
+            tips, why = [], f"cannot read the repository ({type(exc).__name__})"
+        found.append((not why, f"{name} main: {why or 'seen, local and remotes'}"))
+        if not tips:
+            continue
+        for tool, provider in (("claude", "anthropic"), ("opencode-go", "opencode")):
+            sign_in = signin.current(provider, repo.path, tips[0])
+            found.append(("account" in sign_in,
+                          f"{name} {tool}: {'sign-in can be told' if 'account' in sign_in else sign_in['refused']}"))
+    found.append((True, "codex: not covered, a Codex limit is an ordinary failure"))
+    return found
 
 
 def _starts_allowed() -> tuple[int, str]:
@@ -726,8 +779,9 @@ def format_rows(rows: list[dict]) -> list[str]:
 
 def register(sub) -> dict:
     p = sub.add_parser("resume", help="work stopped by a usage limit: show, allow, cancel, start")
-    p.add_argument("action", nargs="?", default="list", choices=("list", "allow", "cancel", "run"),
-                   help="default: list what waits, since when, until when and why, and what is allowed")
+    p.add_argument("action", nargs="?", default="list", choices=("list", "allow", "cancel", "run", "check"),
+                   help="default: list what waits, since when, until when and why, and what is allowed; "
+                        "check: whether a resume could start from here now, and if not, why")
     p.add_argument("releases", nargs="*", metavar="RELEASE", help="release ids for allow and cancel")
     p.add_argument("--lane", default="implement", help="lane for allow and run (default implement)")
     p.add_argument("--all", action="store_true",
@@ -798,10 +852,16 @@ def _cancel(args, log) -> int:
 def _cmd(args, log) -> int:
     wants = args.action == "allow" or args.action == "cancel" and not args.all
     if wants != bool(args.releases):
-        raise render.CliError("allow takes release ids; cancel takes release ids or --all; list and run take none",
+        raise render.CliError("allow takes release ids; cancel takes release ids or --all; list, run and check take none",
                               fix="lanectl resume --help", code=2, slug="usage")
     if args.action != "list" and not isinstance(log, EventLog):
         raise render.CliError("resume works only with the local event log", code=5, slug="resume_backend")
+    if args.action == "check":
+        found = check(args.lane)
+        for ok, line in found:
+            print(f"{'ok' if ok else 'NO':3} {line}")
+        print("This is the environment of this shell; a timer may have another.")
+        return 0 if all(ok for ok, _ in found) else 1
     if args.action == "run":
         for line in run(log, args.lane) or ["nothing to continue"]:
             print(line)

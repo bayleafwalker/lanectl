@@ -494,10 +494,13 @@ def managed(name: str, document: dict):
     ("ANTHROPIC_ORGANIZATION_ID", lambda m: m.setenv("ANTHROPIC_ORGANIZATION_ID", SECRET)),
     ("CLAUDE_SOMETHING_NOBODY_LISTED", lambda m: m.setenv("CLAUDE_SOMETHING_NOBODY_LISTED", "")),
     ("CLAUDE_CODE_NEW_THING", lambda m: settings(".claude/settings.json", {"env": {"CLAUDE_CODE_NEW_THING": "1"}})),
-    ("profile folder", lambda m: settings(".config/anthropic/configs/default.json", {})),
+    ("holds configs/default.json", lambda m: settings(".config/anthropic/configs/default.json", {})),
     ("managed-settings.d/10-x.json sets env", lambda m: managed("managed-settings.d/10-x.json", {"env": {}})),
     ("sets apiKeyHelper", lambda m: managed("no-managed-settings.json", {"apiKeyHelper": SECRET})),
     ("sets forceLoginMethod", lambda m: managed("managed-settings.d/a.json", {"forceLoginMethod": "console"})),
+    ("CLAUDE_CONFIG_DIR is set in settings.json",
+     lambda m: settings(".claude/settings.json", {"env": {"CLAUDE_CONFIG_DIR": "/elsewhere"}})),
+    ("holds active_config", lambda m: settings(".config/anthropic/active_config", {})),
     ("remote-settings.json sets env", lambda m: settings(".claude/remote-settings.json", {"env": {"A": "1"}})),
     ("ANTHROPIC_BASE_URL", lambda m: m.setenv("ANTHROPIC_BASE_URL", SECRET)),
     ("CLAUDE_CODE_OAUTH_TOKEN", lambda m: m.setenv("CLAUDE_CODE_OAUTH_TOKEN", SECRET)),
@@ -697,3 +700,42 @@ def test_the_command_lists_what_waits(world, capsys):
     assert cli.main(["resume", "cancel", "no-such"]) == 3
     assert cli.main(["resume", "cancel"]) == 2
     assert cli.main(["resume", "cancel", "--all"]) == 0
+
+
+def test_an_empty_profile_folder_does_not_stop_it(world):
+    log, clock, _ = world
+    for name in ("configs", "credentials"):
+        (Path(os.environ["HOME"]) / ".config/anthropic" / name).mkdir(parents=True)
+    stop(log)
+    clock.now += 2 * HOUR
+    assert "-> candidate" in run(log)[-1]
+
+
+def test_a_link_on_main_is_not_written_through(world, estate, tmp_path):
+    repo = Path(estate[0])
+    log, clock, _ = world
+    stop(log)
+    outside = tmp_path / "outside.txt"
+    outside.write_text("untouched")
+    target = "tests/test_acc_item_a.py"
+    (repo / target).parent.mkdir(parents=True, exist_ok=True)
+    (repo / target).symlink_to(outside)
+    subprocess.run(["git", "-C", repo, "add", "-A"], check=True)
+    subprocess.run(["git", "-C", repo, "commit", "-qm", "a link"], check=True)
+    clock.now += 2 * HOUR
+    assert "cannot tell" in run(log)[-1]
+    assert outside.read_text() == "untouched" and len(claims(log)) == 1
+
+
+def test_check_says_whether_a_resume_could_start(world, monkeypatch, capsys):
+    log, _, _ = world
+    before = log.read()
+    assert command(log, "check") == 1                        # no OpenCode sign-in in this home
+    out = capsys.readouterr().out
+    assert "claude: sign-in can be told" in out and "opencode-go: no OpenCode sign-in database" in out
+    assert "sandbox: starts" in out and "seen, local and remotes" in out
+    monkeypatch.setenv("ANTHROPIC_API_KEY", SECRET)
+    assert command(log, "check") == 1
+    out = capsys.readouterr().out
+    assert "claude: ANTHROPIC_API_KEY is set in the environment" in out and SECRET not in out
+    assert log.read() == before

@@ -1,7 +1,9 @@
 """The OpenCode sign-in check, on an invented home: what is trusted and what stops a start."""
 import json
+import os
 import sqlite3
 import subprocess
+import sys
 
 import pytest
 
@@ -22,14 +24,59 @@ def home(tmp_path, monkeypatch):
     return folder, repo
 
 
-def write_key(folder, key, kind="key"):
+def write_rows(folder, *rows):
+    """``(integration, id, value, active)`` in the columns OpenCode 2 uses."""
     database = sqlite3.connect(folder / ".local/share/opencode/opencode.db")
-    database.execute("CREATE TABLE IF NOT EXISTS credential (integration_id text, value text, active integer)")
+    database.execute("CREATE TABLE IF NOT EXISTS credential (id text, integration_id text, value text, active integer)")
     database.execute("DELETE FROM credential")
-    database.execute("INSERT INTO credential VALUES ('opencode-go', ?, 1)",
-                     (json.dumps({"type": kind, "key": key}),))
+    for integration, row, value, active in rows:
+        database.execute("INSERT INTO credential VALUES (?, ?, ?, ?)", (row, integration, json.dumps(value), active))
     database.commit()
     database.close()
+
+
+def go_row(key="invented-key-1", kind="key"):
+    return ("opencode-go", "cred_go", {"type": kind, "key": key}, 1)
+
+
+def write_key(folder, key, kind="key"):
+    write_rows(folder, go_row(key, kind))
+
+
+def console_row(access="invented-access", org="org_invented", active=1):
+    return ("opencode", "cred_console", {"type": "oauth", "methodID": "device", "access": access, "refresh": access,
+                                         "expires": 1, "metadata": {"server": "https://console.invalid", "orgID": org}},
+            active)
+
+
+#: Stands in for ``opencode serve``: answers /api/config with what the test wrote beside it.
+STUB = f"""#!{sys.executable}
+import json, os, sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        with open(os.path.join(os.path.dirname(sys.argv[0]), "console.json"), "rb") as fh:
+            body = fh.read()
+        self.send_response(200); self.send_header("content-length", str(len(body))); self.end_headers()
+        self.wfile.write(body)
+server = HTTPServer(("127.0.0.1", 0), H)
+print(f"server listening on http://127.0.0.1:{{server.server_port}}", flush=True)
+server.serve_forever()
+"""
+
+
+def console(folder, info):
+    """OpenCode as it answers when the console sent ``info``, or nothing (``None``)."""
+    binary = folder / "bin"
+    binary.mkdir(exist_ok=True)
+    (binary / "opencode").write_text(STUB)
+    (binary / "opencode").chmod(0o755)
+    documents = [{"type": "document", "path": "/home/opencode.json", "info": {"providers": {"local": {}}}}]
+    if info is not None:
+        documents.insert(0, {"type": "document", "info": info})
+    (binary / "console.json").write_text(json.dumps(documents))
+    return {"PATH": f"{binary}{os.pathsep}{os.environ['PATH']}"}
 
 
 def check(home, **env):
@@ -68,3 +115,36 @@ def test_an_unknown_kind_or_no_sign_in_stops_it(home):
     (home[0] / ".local/share/opencode/opencode.db").unlink()
     assert "no OpenCode sign-in" in check(home)["refused"]
     assert signin.current("codex", home[1], "HEAD", {}) == {"refused": "codex sign-ins are not covered"}
+
+
+@pytest.mark.parametrize("info", [{}, {"providers": {"other": {"name": "x"}}}])
+def test_a_console_account_beside_the_go_key_does_not_stop_it(home, info):
+    env = console(home[0], info)
+    write_rows(home[0], go_row(), console_row(), ("opencode-go", "old", {"type": "key", "key": "old"}, 0),
+               ("openrouter", "cred_other", {"type": "oauth"}, 1))
+    first = check(home, **env)
+    assert "account" in first
+    write_rows(home[0], go_row(), console_row(access="renewed"))
+    assert check(home, **env) == first                      # a renewed token is the same sign-in
+    write_rows(home[0], go_row(), console_row(org="org_other"))
+    assert check(home, **env) != first
+    write_rows(home[0], go_row("invented-key-2"), console_row())
+    assert check(home, **env) != first
+    write_rows(home[0], go_row())
+    assert check(home, **env) != first
+
+
+@pytest.mark.parametrize("info, why", [
+    ({"providers": {"opencode-go": {"settings": {"baseURL": "x"}}}}, "Console configures opencode-go"),
+    ({"providers": {"opencode-go": {}}}, "Console configures opencode-go"),
+    (None, "did not say"),
+])
+def test_a_console_that_takes_over_go_or_says_nothing_stops_it(home, monkeypatch, info, why):
+    monkeypatch.setattr(signin, "ASK_S", 3)
+    write_rows(home[0], go_row(), console_row())
+    assert why in check(home, **console(home[0], info))["refused"]
+
+
+def test_a_console_account_without_a_go_key_stops_it(home):
+    write_rows(home[0], console_row())
+    assert "no active opencode-go" in check(home)["refused"]

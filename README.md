@@ -75,15 +75,22 @@ that runs it on a terminal counts as a person. When in doubt it does not start, 
   failure.
 - **Same work:** the release, its acceptance files, the lane and the repository settings must be
   as they were, also under the same revision number.
+- **See it beforehand:** `lanectl resume check` says, without any limit having happened, whether
+  a resume could start from this shell now (sign-ins per repository, `main` reachable, the lane's
+  sandbox, the cap), and if not, why. It exits 1 if anything would stop it.
 - **Not already done:** before a start, the release's acceptance tests run on the current main
   (local and remote) in the lane's sandbox and time limit. If they pass, a commit since the base
   names the release, or they cannot be run, you are asked instead. If they fail it starts, from
   the release's base like any new attempt.
 - **Same sign-in:** a Claude subscription account or OpenCode Go key, identified by a digest.
   For Claude, any `ANTHROPIC_*` or `CLAUDE_*` variable outside a short documented list (in the
-  environment or a settings `env` block), an API key or key helper, a `.config/anthropic` folder,
-  or managed settings with `env`, a key helper or sign-in settings stop the start. For OpenCode,
-  an API key, config variable or own provider settings do. The name is shown, never its value.
+  environment or a settings `env` block), an API key or key helper, anything inside a
+  `.config/anthropic` folder, or managed settings with `env`, a key helper or sign-in settings stop the start. For OpenCode,
+  an API key, config variable or own provider settings do. An active OpenCode Console account
+  (`opencode`) is allowed only if OpenCode says the Console's configuration leaves `opencode-go`
+  alone: when it names it, `opencode-go/` models are billed through that account. lanectl starts
+  a private `opencode serve` for the question; no answer means no start. Names are shown, never
+  values.
   So run the timer from a plain environment, not from inside a Claude Code session. lanectl
   cannot see what a provider bills on its own side (extra usage, "use balance").
 - Without a reset time in the message, OpenCode Go's window length plus 10 minutes is tried

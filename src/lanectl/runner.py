@@ -592,6 +592,10 @@ def _copy_acceptance(rel: WorkRelease, wt: Path) -> dict[str, bytes]:
     for f in rel.acceptance.files:
         data = (Path(rel.release_dir) / "files" / f).read_bytes()
         dst = wt / f
+        # A link in the checkout would be written through, to wherever it points.
+        inside = not Path(f).is_absolute() and ".." not in Path(f).parts
+        if not inside or any(p.is_symlink() for p in (dst, *dst.parents) if p != wt and p.is_relative_to(wt)):
+            raise RuntimeError(f"acceptance file {f} would be written through a link or outside the checkout")
         dst.parent.mkdir(parents=True, exist_ok=True)
         dst.write_bytes(data)
         out[f] = data

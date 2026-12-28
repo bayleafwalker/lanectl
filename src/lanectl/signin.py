@@ -8,17 +8,28 @@ OpenCode sign-in is kept only as part of a digest.
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
 import re
+import secrets
+import signal
 import sqlite3
 import subprocess
+import tempfile
+import time
+import urllib.parse
+import urllib.request
 from pathlib import Path
+
+from .opencode_binary import host_opencode
 
 #: Administrator settings; module values so that tests can point elsewhere.
 CLAUDE_MANAGED = "/etc/claude-code/managed-settings.json"
 OPENCODE_MANAGED = "/etc/opencode"
+#: How long OpenCode is given to say what a console account configures.
+ASK_S = 30
 
 #: The only ``ANTHROPIC_*`` and ``CLAUDE_*`` variables that do not stop a start. Each is
 #: described in https://code.claude.com/docs/en/env-vars (read 2026-12-28) and selects
@@ -52,9 +63,9 @@ def _digest(*parts: str) -> str:
     return hashlib.sha256("\0".join(("lanectl.resume", *parts)).encode()).hexdigest()[:24]
 
 
-def _variables(provider: str, names, where: str) -> None:
+def _variables(provider: str, names, where: str, harmless=CLAUDE_HARMLESS) -> None:
     for name in sorted(names):
-        if name not in CLAUDE_HARMLESS and _VARIABLES[provider].fullmatch(str(name)):
+        if name not in harmless and _VARIABLES[provider].fullmatch(str(name)):
             raise Unclear(f"{name} is set in {where}")
 
 
@@ -117,11 +128,24 @@ def _managed(folder: Path) -> None:
                 raise Unclear(f"{label} sets {key}")
 
 
+def _profiles(folder: Path) -> None:
+    """An API profile folder may be empty, directories and all; anything in it stops."""
+    def unreadable(exc):
+        raise Unclear("cannot read .config/anthropic") from None
+
+    if not os.path.lexists(folder):
+        return
+    if folder.is_symlink() or not folder.is_dir():
+        raise Unclear(".config/anthropic is not a plain folder")
+    for at, folders, files in os.walk(folder, onerror=unreadable):
+        for name in sorted(files) + sorted(n for n in folders if (Path(at) / n).is_symlink()):
+            raise Unclear(f".config/anthropic holds {(Path(at) / name).relative_to(folder)}")
+
+
 def _claude(env, home: Path, repo: Path, sha: str) -> str:
     _variables("anthropic", env, "the environment")
     for base in {home / ".config", Path(env.get("XDG_CONFIG_HOME") or home / ".config")}:
-        if (base / "anthropic").exists():
-            raise Unclear("an API profile folder exists (.config/anthropic)")
+        _profiles(base / "anthropic")
     folder = Path(env.get("CLAUDE_CONFIG_DIR") or home / ".claude")
     _managed(folder)
     state = (folder if env.get("CLAUDE_CONFIG_DIR") else home) / ".claude.json"
@@ -138,7 +162,8 @@ def _claude(env, home: Path, repo: Path, sha: str) -> str:
         block = document.get("env") or {}
         if not isinstance(block, dict):
             raise Unclear(f"cannot read {label}")
-        _variables("anthropic", block, label)
+        # A settings block may not move the settings themselves: they would go unread.
+        _variables("anthropic", block, label, CLAUDE_HARMLESS - {"CLAUDE_CONFIG_DIR"})
     account = (documents[0][0] or {}).get("oauthAccount")
     if not isinstance(account, dict) or not isinstance(account.get("accountUuid"), str):
         raise Unclear("no subscription sign-in is recorded in .claude.json")
@@ -170,18 +195,85 @@ def _opencode(env, home: Path, repo: Path, sha: str) -> str:
         connection = sqlite3.connect(f"{database.resolve().as_uri()}?mode=ro", uri=True, timeout=5)
         try:
             rows = connection.execute(
-                "SELECT integration_id, value FROM credential WHERE integration_id IN ('opencode-go', 'opencode')"
-                " AND (active = 1 OR active IS NULL) ORDER BY integration_id, value").fetchall()
+                "SELECT integration_id, id, value FROM credential WHERE integration_id IN ('opencode-go', 'opencode')"
+                " AND (active = 1 OR active IS NULL) ORDER BY integration_id, id").fetchall()
         finally:
             connection.close()
-        values = [(name, json.loads(value)) for name, value in rows]
-        keys = [(name, value["key"]) for name, value in values
-                if value["type"] in ("key", "api") and isinstance(value["key"], str)]
-    except (sqlite3.Error, ValueError, TypeError, KeyError):
+        parts, console, go = [], False, False
+        for name, row, text in rows:
+            value = json.loads(text)
+            if value["type"] in ("key", "api") and isinstance(value["key"], str):
+                parts += [name, "key", value["key"]]
+            elif name == "opencode" and value["type"] == "oauth":
+                # Tokens are renewed all the time; which sign-in it is does not change.
+                known = value.get("metadata") or {}
+                parts += [name, "oauth", row, str(known.get("server")), str(known.get("orgID"))]
+            else:
+                raise Unclear("the kind of OpenCode sign-in cannot be told")
+            go = go or name == "opencode-go"
+            console = console or name == "opencode"
+    except (sqlite3.Error, ValueError, TypeError, KeyError, AttributeError):
         raise Unclear("cannot read the OpenCode sign-in") from None
-    if not keys or len(keys) != len(values):
-        raise Unclear("the kind of OpenCode sign-in cannot be told")
-    return _digest("opencode", *(part for pair in keys for part in pair))
+    if not go:
+        raise Unclear("there is no active opencode-go sign-in")
+    if console:
+        _console_leaves_go_alone(env)
+    return _digest("opencode", *parts)
+
+
+def _console_leaves_go_alone(env) -> None:
+    """Ask OpenCode whether an ``opencode`` account's configuration takes over ``opencode-go``.
+
+    That configuration is held by the OpenCode Console, not on disk. When it names the
+    provider, ``opencode-go/`` models are sent with the account's token and address.
+    A private server is started in an empty folder, asked, and stopped.
+    """
+    password = secrets.token_hex(16)
+    with tempfile.TemporaryDirectory(prefix="lanectl-ask-") as folder, tempfile.TemporaryFile("w+") as said:
+        try:
+            child = subprocess.Popen(
+                [host_opencode(env.get("PATH")), "serve", "--hostname", "127.0.0.1", "--port", "0"],
+                cwd=folder, env={**env, "OPENCODE_PASSWORD": password}, stdin=subprocess.DEVNULL,
+                stdout=said, stderr=subprocess.STDOUT, start_new_session=True)
+        except OSError:
+            raise Unclear("cannot run OpenCode to see what the console account configures") from None
+        try:
+            documents = _console_documents(child, said, folder, password, time.monotonic() + ASK_S)
+        finally:
+            try:
+                os.killpg(child.pid, signal.SIGKILL)          # our own child's group
+            except ProcessLookupError:
+                pass
+            child.wait()
+    if not documents:
+        raise Unclear("OpenCode did not say what the console account configures")
+    for info in documents:
+        for key in ("provider", "providers"):
+            if "opencode-go" in (info.get(key) or {}):
+                raise Unclear("the OpenCode Console configures opencode-go, so its account would be used")
+
+
+def _console_documents(child, said, folder: str, password: str, deadline: float) -> list[dict]:
+    """The configuration documents that come from no file: what the console sent."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    token = base64.b64encode(f"opencode:{password}".encode()).decode()
+    query = urllib.parse.urlencode({"location[directory]": os.path.realpath(folder)})
+    while time.monotonic() < deadline and child.poll() is None:
+        said.seek(0)
+        address = re.search(r"listening on (http://127\.0\.0\.1:\d+)", said.read())
+        if address:
+            request = urllib.request.Request(f"{address[1]}/api/config?{query}",
+                                             headers={"authorization": f"Basic {token}"})
+            try:
+                with opener.open(request, timeout=5) as answer:
+                    found = [d["info"] for d in json.load(answer)
+                             if d.get("type") == "document" and "path" not in d]
+                if found:
+                    return found
+            except (OSError, ValueError, TypeError, KeyError, AttributeError):
+                pass
+        time.sleep(0.3)
+    return []
 
 
 def current(provider: str, repo: Path, sha: str, env=None) -> dict:
